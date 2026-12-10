@@ -59,6 +59,7 @@ pub struct ProxyState {
     pub twitch: Arc<RwLock<TwitchClient>>,
     pub config: Arc<RwLock<AppConfig>>,
     pub status: Arc<RwLock<AdblockLiveStatus>>,
+    channel_statuses: Arc<RwLock<HashMap<String, AdblockLiveStatus>>>,
     pub vod_audio: Arc<RwLock<VodAudioState>>,
     variants: Arc<RwLock<HashMap<String, VariantMapping>>>,
     shadows: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<ChannelShadowState>>>>>,
@@ -111,6 +112,7 @@ impl HlsProxyServer {
             twitch: Arc::new(RwLock::new(twitch)),
             config: Arc::new(RwLock::new(config)),
             status: Arc::new(RwLock::new(AdblockLiveStatus::default())),
+            channel_statuses: Arc::new(RwLock::new(HashMap::new())),
             vod_audio: Arc::new(RwLock::new(VodAudioState::default())),
             variants: Arc::new(RwLock::new(HashMap::new())),
             shadows: Arc::new(RwLock::new(HashMap::new())),
@@ -173,6 +175,7 @@ impl HlsProxyServer {
         if clean.is_empty() {
             return;
         }
+        self.state.channel_statuses.write().remove(&clean);
         let maybe_arc = { self.state.shadows.read().get(&clean).cloned() };
         if let Some(arc) = maybe_arc {
             let mut st = arc.lock().await;
@@ -376,6 +379,26 @@ impl HlsProxyServer {
 
     pub fn live_status(&self) -> AdblockLiveStatus {
         self.state.status.read().clone()
+    }
+
+    pub fn channel_live_status(&self, channel_login: &str) -> AdblockLiveStatus {
+        let clean = channel_login.trim().to_lowercase();
+        if let Some(st) = self.state.channel_statuses.read().get(&clean) {
+            return st.clone();
+        }
+        let cfg = self.state.config.read().clone();
+        let engine = self
+            .state
+            .active_channel_engine
+            .read()
+            .get(&clean)
+            .cloned()
+            .unwrap_or_else(|| cfg.adblock_mode.short_label().to_string());
+        AdblockLiveStatus {
+            active: cfg.adblock_mode != AdblockMode::Off || cfg.proxies.net_proxy_enabled,
+            engine_name: engine,
+            ..Default::default()
+        }
     }
 
     pub fn vod_audio_state(&self) -> VodAudioState {
@@ -1230,6 +1253,12 @@ async fn handle_variant_playlist(
         } else {
             mapping.quality_label.clone()
         };
+        let snapshot = st.clone();
+        drop(st);
+        state
+            .channel_statuses
+            .write()
+            .insert(mapping.channel.clone(), snapshot);
     }
 
     m3u8_response(output)

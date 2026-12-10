@@ -375,7 +375,7 @@
               <div id="msInlineBar" class="ms-inline-bar hidden">
                 <div class="ms-inline-left">
                   <span class="ms-inline-title" data-i18n="nav_multistream">Multi-Stream</span>
-                  <span id="msStreamCount" class="ms-count-pill">1 flux</span>
+                  <span id="msStreamCount" class="ms-count-pill">1</span>
                   <div class="ms-layout-switcher" id="msLayoutSeg">
                     <button data-layout="auto" class="ms-lay-btn active" data-i18n-title="ms_lay_auto" title="Grille automatique"></button>
                     <button data-layout="focus" class="ms-lay-btn" data-i18n-title="ms_lay_focus" title="Focus (principal à gauche)"></button>
@@ -414,7 +414,24 @@
                 <div id="videoOfflineOverlay" class="video-offline-overlay hidden"></div>
                 <div id="audioOnlyOverlay" class="audio-only-overlay hidden"></div>
                 <div id="videoPipPlaceholder" class="video-pip-placeholder hidden"></div>
+                <div id="videoPopoutPlaceholder" class="video-pip-placeholder video-popout-placeholder hidden"></div>
                 <div class="player-top-gradient"></div>
+                <div id="popoutStageTopBar" class="popout-stage-topbar hidden">
+                  <div class="popout-stage-ident">
+                    <img id="popoutTopAvatar" class="popout-top-av hidden" alt="" />
+                    <div class="popout-top-txt">
+                      <div class="popout-top-name-row">
+                        <span class="live-dot"></span>
+                        <span id="popoutTopName" class="popout-top-name">—</span>
+                      </div>
+                      <span id="popoutTopSub" class="popout-top-sub"></span>
+                    </div>
+                  </div>
+                  <div class="popout-stage-actions">
+                    <button id="btnPopoutPin" class="popout-top-btn" type="button" data-i18n-title="popout_pin" title="Toujours au-dessus"></button>
+                    <button id="btnPopoutReturn" class="popout-top-btn" type="button" data-i18n-title="popout_return_main" title="Ramener dans la fenêtre principale"></button>
+                  </div>
+                </div>
                 <button id="btnWatchMini" class="video-top-btn top-left" data-i18n-title="tt_mini" title="Réduire en Mini-Lecteur"></button>
                 <button id="btnStopStream" class="video-top-btn top-right danger-hover" data-i18n-title="tt_close_player" title="Fermer le lecteur"></button>
                 <div id="adblockOverlayPill" class="adblock-overlay-pill hidden"></div>
@@ -531,6 +548,7 @@
                     <button id="btnWatchAdblock" class="cag-btn" data-i18n-title="ab_pop_title" title="Ad Blocker & Proxies"></button>
                     <button id="btnWatchMulti" class="cag-btn"></button>
                     <button id="btnWatchPipOverlay" class="cag-btn" data-i18n-title="tt_pip_overlay" title="Add floating PiP stream over player (max 2)"></button>
+                    <button id="btnWatchPopout" class="cag-btn" data-i18n-title="tt_popout_window" title="Open stream in a separate window"></button>
                   </div>
                   <div id="watchAdblockPopover" class="ab-popover hidden"></div>
                   <div class="channel-live-metrics">
@@ -640,26 +658,26 @@
                   <!-- BetterTTV-Style Continuous Emote & Emoji Picker -->
                   <div id="emotePicker" class="emote-picker hidden">
                     <div class="ep-top-bar">
-                      <div class="ep-brand-mark" id="epBrandMark" title="Émotes & Emojis"></div>
+                      <div class="ep-brand-mark" id="epBrandMark" data-i18n-title="ep_brand_tip" title="Emotes & Emojis"></div>
                       <div class="ep-search-box">
                         <span class="ep-search-ico" id="epSearchIcon"></span>
-                        <input id="emoteSearchInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat_emote_search" placeholder="Rechercher une émote ou un emoji…" />
-                        <button type="button" id="btnClearEmoteSearch" class="ep-search-clear hidden" title="Effacer">×</button>
+                        <input id="emoteSearchInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat_emote_search" placeholder="Search emotes or emojis…" />
+                        <button type="button" id="btnClearEmoteSearch" class="ep-search-clear hidden" data-i18n-title="ep_clear" title="Clear">×</button>
                       </div>
-                      <button type="button" id="btnCloseEmotePicker" class="icon-btn small ep-close-btn" title="Fermer">×</button>
+                      <button type="button" id="btnCloseEmotePicker" class="icon-btn small ep-close-btn" data-i18n-title="ep_close" title="Close">×</button>
                     </div>
                     <div class="ep-body">
                       <div id="epSidebar" class="ep-sidebar" role="tablist"></div>
                       <div class="ep-main">
                         <div id="emotePickerGrid" class="emote-picker-grid"></div>
                         <div id="emotePickerFooter" class="ep-footer">
-                          <div class="ep-footer-hint">Survole une émote · Tape <code>:nom</code> ou <code>Tab</code> dans le chat</div>
+                          <div class="ep-footer-hint" id="epFooterHint"></div>
                         </div>
                       </div>
                     </div>
                     <div id="epFavTip" class="ep-tip-bar">
-                      <span class="ep-tip-text">💡 Appuyez sur <kbd>Alt</kbd> + Clic sur les émotes pour les ajouter aux favoris</span>
-                      <button type="button" id="btnDismissEpTip" class="ep-tip-close" title="Masquer">×</button>
+                      <span class="ep-tip-text" id="epFavTipText"></span>
+                      <button type="button" id="btnDismissEpTip" class="ep-tip-close" data-i18n-title="ep_hide" title="Hide">×</button>
                     </div>
                   </div>
                   <div id="chatAutocomplete" class="chat-ac-popup hidden" role="listbox"></div>
@@ -840,7 +858,7 @@
             <form id="msPickerSearchForm" class="ms-picker-search-wrap">
               <span id="msPickerSearchIco" class="ms-picker-search-ico"></span>
               <input id="msPickerSearchInput" type="text" data-i18n-placeholder="ms_picker_search" placeholder="Filtrer ou rechercher un live…" autocomplete="off" />
-              <button type="button" id="btnMsPickerSearchClear" class="ms-picker-search-clear hidden" aria-label="Effacer">×</button>
+              <button type="button" id="btnMsPickerSearchClear" class="ms-picker-search-clear hidden" data-i18n-title="ep_clear" title="Clear">×</button>
             </form>
           </div>
           <div id="msPickerContextBar" class="ms-picker-context-bar hidden"></div>
@@ -917,6 +935,9 @@
 
     <!-- Floating Sidebar Live Hover Preview Card -->
     <div id="sidebarHoverPreview" class="sidebar-hover-preview hidden"></div>
+
+    <!-- Floating Stream Context Menu (Open in new window / +Chat / Multi-Stream) -->
+    <div id="streamCtxMenu" class="stream-ctx-menu hidden" role="menu"></div>
 
     <!-- Toast Notification -->
     <div id="toast" class="toast hidden"></div>

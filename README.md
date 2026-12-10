@@ -34,7 +34,7 @@ A fast, lightweight, feature-rich native Windows desktop client for Twitch, buil
 
 Grab the ready-to-use Windows installer from the **[Releases](https://github.com/razeNFR/XtraPlus-Desktop/releases/latest)** page:
 
-- **`XtraPlus-Desktop-Setup-0.2.1.exe`** — standard Windows installer (custom install folder, optional Desktop & Start Menu shortcuts, live install progress log).
+- **`XtraPlus-Desktop-Setup-0.2.2.exe`** — standard Windows installer (custom install folder, optional Desktop & Start Menu shortcuts, live install progress log).
 - **Built-in auto-updater:** automatically checks GitHub Releases on startup (or manually in **Settings → About**), verifies download integrity (SHA-256), and launches the installer seamlessly while preserving your Twitch account, settings, and local watch statistics.
 
 > [!NOTE]
@@ -56,6 +56,7 @@ Grab the ready-to-use Windows installer from the **[Releases](https://github.com
 - **Audio Processing:** Calibrated audio normalization (compressor) and per-streamer saved volume levels.
 
 ### Multi-Tasking
+- **Multi-Window Popout (Multi-Monitor):** Open any live stream in its own independent Windows window (via the **New window** button, right-click menu, hover button, or middle-click) with the full XtraPlus player, audio normalization, Swap/Swap+ ad-blocking, Always-on-Top pin, collapsible independent chat, and smooth zero-gap handoff back and forth.
 - **Multi-Stream:** Watch up to 6 live streams simultaneously in flexible layouts (Auto Grid, Focus, Cinema, Side-by-Side, Stacked) with Smart Auto quality, saved channel groups, double-click expand/swap, and instant chat switching.
 - **Overlay PiP & Frameless Windows PiP:** Pin 1–2 draggable/resizable overlay streams directly on top of the main player (double-click to swap), or pop out a frameless Always-On-Top Windows PiP window.
 - **Floating Cinema Mini-Player:** Draggable, corner-snapping mini-player while browsing Home, Categories, or Following.

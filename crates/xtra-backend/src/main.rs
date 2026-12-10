@@ -42,6 +42,7 @@ struct AppState {
     twitch: RwLock<TwitchClient>,
     proxy: HlsProxyServer,
     chat_handle: Mutex<Option<ChatHandle>>,
+    popout_chats: Mutex<HashMap<String, ChatHandle>>,
     sysmon: Mutex<sysmon::SysMonitor>,
     events_tx: broadcast::Sender<BackendEvent>,
 }
@@ -52,6 +53,16 @@ impl AppState {
             let _ = self.events_tx.send(BackendEvent {
                 event: event.to_string(),
                 target: None,
+                payload: val,
+            });
+        }
+    }
+
+    fn emit_to<T: Serialize>(&self, target: &str, event: &str, payload: &T) {
+        if let Ok(val) = serde_json::to_value(payload) {
+            let _ = self.events_tx.send(BackendEvent {
+                event: event.to_string(),
+                target: Some(target.to_string()),
                 payload: val,
             });
         }
@@ -1218,10 +1229,17 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             to_val(state.proxy.vod_url(&video_id, seek_preview.as_deref()))
         }
 
-        "get_proxy_status" => to_val(ProxyStatusPayload {
-            adblock: state.proxy.live_status(),
-            vod_audio: state.proxy.vod_audio_state(),
-        }),
+        "get_proxy_status" => {
+            let ch = opt_str(&args, "channel_login").or_else(|| opt_str(&args, "channel"));
+            let adblock = match ch {
+                Some(ref login) if !login.trim().is_empty() => state.proxy.channel_live_status(login),
+                _ => state.proxy.live_status(),
+            };
+            to_val(ProxyStatusPayload {
+                adblock,
+                vod_audio: state.proxy.vod_audio_state(),
+            })
+        }
 
         "stop_proxy_channel" => {
             let channel = req_str(&args, "channel")?;
@@ -1261,7 +1279,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let st = state.clone();
             tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
-                    st.emit("chat-event", &ev);
+                    st.emit_to("main", "chat-event", &ev);
                 }
             });
             Ok(Value::Null)
@@ -1282,6 +1300,68 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
         "disconnect_chat" => {
             if let Some(old) = state.chat_handle.lock().take() {
+                old.disconnect();
+            }
+            Ok(Value::Null)
+        }
+
+        "popout_connect_chat" => {
+            let session_id = req_str(&args, "session_id")?;
+            let channel_login = req_str(&args, "channel_login")?;
+            let channel_id = opt_str(&args, "channel_id").unwrap_or_default();
+            if let Some(old) = state.popout_chats.lock().remove(&session_id) {
+                old.disconnect();
+            }
+            let accounts = state.storage.list_accounts().unwrap_or_default();
+            let cfg = state.config.read().clone();
+            let active_acc = cfg
+                .active_account_id
+                .as_deref()
+                .and_then(|id| accounts.iter().find(|a| a.user_id == id));
+
+            let (tok, nick) = if cfg.chat.anonymous_mode {
+                (None, None)
+            } else {
+                match active_acc {
+                    Some(a) => (
+                        a.web_token.clone().or_else(|| a.code_token.clone()),
+                        Some(a.login.clone()),
+                    ),
+                    None => (None, None),
+                }
+            };
+
+            let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
+            let handle = spawn_chat_session(channel_login, channel_id, tok, nick, tx);
+            state.popout_chats.lock().insert(session_id.clone(), handle);
+
+            let st = state.clone();
+            let target = format!("popout:{session_id}");
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    st.emit_to(&target, "popout-chat-event", &ev);
+                }
+            });
+            Ok(Value::Null)
+        }
+
+        "popout_send_chat_message" => {
+            let session_id = req_str(&args, "session_id")?;
+            let channel_login = req_str(&args, "channel_login")?;
+            let text = req_str(&args, "text")?;
+            let reply_parent_msg_id = opt_str(&args, "reply_parent_msg_id");
+            if let Some(handle) = state.popout_chats.lock().get(&session_id) {
+                handle.send_message(text, reply_parent_msg_id);
+                let _ = state.storage.record_chat_message_sent(&channel_login);
+                Ok(Value::Null)
+            } else {
+                Err("Chat popout non connecté".into())
+            }
+        }
+
+        "popout_disconnect_chat" => {
+            let session_id = req_str(&args, "session_id")?;
+            if let Some(old) = state.popout_chats.lock().remove(&session_id) {
                 old.disconnect();
             }
             Ok(Value::Null)
@@ -1916,6 +1996,7 @@ async fn main() {
         twitch: RwLock::new(twitch),
         proxy,
         chat_handle: Mutex::new(None),
+        popout_chats: Mutex::new(HashMap::new()),
         sysmon: Mutex::new(sysmon::SysMonitor::new(parent_pid)),
         events_tx,
     });

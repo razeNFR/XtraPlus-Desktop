@@ -10,6 +10,7 @@ const {
   clipboard,
   Menu,
   net,
+  nativeTheme,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -68,6 +69,8 @@ let activateWindow = null;
 let clipWindow = null;
 
 let pipSession = null;
+const popoutWindows = new Map();
+let popoutSeq = 1;
 
 let backendProc = null;
 let backendPort = 0;
@@ -287,7 +290,13 @@ function connectBackendEvents() {
               }
               continue;
             }
-            if (ev.target === 'main') emitToWindow(mainWindow, ev.event, ev.payload);
+            if (ev.target && ev.target.startsWith('popout:')) {
+              const pid = ev.target.slice('popout:'.length);
+              const entry = popoutWindows.get(pid);
+              if (entry && !entry.win.isDestroyed()) {
+                emitToWindow(entry.win, ev.event, ev.payload);
+              }
+            } else if (ev.target === 'main') emitToWindow(mainWindow, ev.event, ev.payload);
             else if (ev.target === 'pip') emitToWindow(pipWindow, ev.event, ev.payload);
             else emitToAll(ev.event, ev.payload);
           } catch (_) {}
@@ -402,6 +411,12 @@ function createMainWindow() {
     if (clipWindow && !clipWindow.isDestroyed()) {
       clipWindow.destroy();
     }
+    for (const entry of Array.from(popoutWindows.values())) {
+      if (entry.win && !entry.win.isDestroyed()) {
+        try { entry.win.destroy(); } catch (_) {}
+      }
+    }
+    popoutWindows.clear();
     mainWindow = null;
   });
 
@@ -662,6 +677,240 @@ async function handlePipStartDragging() {
         buf.length >= 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
       await callRustRpc('win32_start_drag', { hwnd });
     } catch (_) {}
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Window Independent Stream Popouts (Multi-Monitor support)
+// ---------------------------------------------------------------------------
+function handleOpenStreamPopout(args = {}) {
+  const login = String(args.channel_login || args.channelLogin || '').trim().toLowerCase();
+  if (!login) throw new Error('Missing channel_login for popout');
+
+  for (const [existingId, entry] of popoutWindows.entries()) {
+    if (entry.session.channel_login === login && entry.win && !entry.win.isDestroyed()) {
+      if (entry.win.isMinimized()) entry.win.restore();
+      entry.win.show();
+      entry.win.focus();
+      return { id: existingId, already_open: true };
+    }
+  }
+
+  const popoutId = `pop-${popoutSeq++}`;
+  const withChat = Boolean(args.with_chat ?? args.withChat ?? false);
+  const handoffFromMain = Boolean(args.handoff_from_main ?? args.handoffFromMain ?? false);
+  const channelName = String(args.channel_name || args.channelName || login);
+  const theme = String(args.theme || 'dark');
+  try {
+    nativeTheme.themeSource = theme === 'light' ? 'light' : 'dark';
+  } catch (_) {}
+
+  const display =
+    mainWindow && !mainWindow.isDestroyed()
+      ? screen.getDisplayMatching(mainWindow.getBounds())
+      : screen.getPrimaryDisplay();
+  const wa = display.workArea;
+  const openCount = popoutWindows.size;
+  const baseW = Math.min(withChat ? 1260 : 940, Math.max(640, wa.width - 80));
+  const baseH = Math.min(540, Math.max(380, wa.height - 80));
+  const offset = (openCount % 6) * 34;
+  const x = Math.round(wa.x + Math.max(16, Math.min(wa.width - baseW - 16, Math.round((wa.width - baseW) / 2) + offset)));
+  const y = Math.round(wa.y + Math.max(16, Math.min(wa.height - baseH - 16, Math.round((wa.height - baseH) / 2) + offset)));
+
+  const session = {
+    id: popoutId,
+    channel_login: login,
+    channel_name: channelName,
+    channel_id: String(args.channel_id || args.channelId || ''),
+    title: String(args.title || ''),
+    game_name: String(args.game_name || args.gameName || ''),
+    avatar_url: String(args.avatar_url || args.avatarUrl || ''),
+    viewer_count: Number(args.viewer_count || args.viewerCount || 0),
+    started_at: args.started_at || args.startedAt || null,
+    with_chat: withChat,
+    audio_only: Boolean(args.audio_only ?? args.audioOnly ?? false),
+    handoff_from_main: handoffFromMain,
+    initial_volume: Number.isFinite(Number(args.volume_percent)) ? Number(args.volume_percent) : null,
+    initial_muted: typeof args.muted === 'boolean' ? args.muted : null,
+  };
+
+  const win = new BrowserWindow({
+    title: `${channelName} — XtraPlus Desktop`,
+    width: baseW,
+    height: baseH,
+    minWidth: 460,
+    minHeight: 260,
+    x,
+    y,
+    frame: true,
+    resizable: true,
+    minimizable: true,
+    maximizable: true,
+    fullscreenable: true,
+    autoHideMenuBar: true,
+    show: false,
+    backgroundColor: theme === 'light' ? '#f4f4f7' : '#0e0e10',
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required',
+    },
+  });
+  win.setMenuBarVisibility(false);
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
+  popoutWindows.set(popoutId, { win, session, shown: false });
+
+  // When opening normally (from card/sidebar), show as soon as UI paints.
+  // When handing off from main player, wait until first decoded frame (or 1.8s fallback) so transition has zero black screen!
+  if (!handoffFromMain) {
+    win.once('ready-to-show', () => {
+      const e = popoutWindows.get(popoutId);
+      if (e && !e.shown && !win.isDestroyed()) {
+        e.shown = true;
+        win.show();
+        win.focus();
+      }
+    });
+  } else {
+    setTimeout(() => {
+      const e = popoutWindows.get(popoutId);
+      if (e && !e.shown && !win.isDestroyed()) {
+        e.shown = true;
+        win.show();
+        win.focus();
+      }
+    }, 1800);
+  }
+
+  win.on('closed', () => {
+    popoutWindows.delete(popoutId);
+    callRustRpc('popout_disconnect_chat', { session_id: popoutId }).catch(() => {});
+    emitToWindow(mainWindow, 'popout-closed', {
+      id: popoutId,
+      channel_login: login,
+    });
+  });
+
+  win.loadURL(`xtra://app/index.html?popout=${encodeURIComponent(popoutId)}`);
+  return { id: popoutId, already_open: false };
+}
+
+function handlePopoutHandoffReady(args = {}) {
+  const id = String(args.id || '');
+  const entry = popoutWindows.get(id);
+  if (!entry) return null;
+  if (!entry.shown && entry.win && !entry.win.isDestroyed()) {
+    entry.shown = true;
+    entry.win.show();
+    entry.win.focus();
+  }
+  emitToWindow(mainWindow, 'popout-handoff-complete', {
+    id,
+    channel_login: entry.session.channel_login,
+  });
+  return null;
+}
+
+function handleFocusStreamPopout(args = {}) {
+  const login = String(args.channel_login || args.channelLogin || '').trim().toLowerCase();
+  const id = String(args.id || '');
+  for (const [key, entry] of popoutWindows.entries()) {
+    if ((id && key === id) || (login && entry.session.channel_login === login)) {
+      if (entry.win && !entry.win.isDestroyed()) {
+        if (entry.win.isMinimized()) entry.win.restore();
+        entry.shown = true;
+        entry.win.show();
+        entry.win.focus();
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function handleCloseStreamPopout(args = {}) {
+  const login = String(args.channel_login || args.channelLogin || '').trim().toLowerCase();
+  const id = String(args.id || '');
+  for (const [key, entry] of popoutWindows.entries()) {
+    if ((id && key === id) || (login && entry.session.channel_login === login)) {
+      if (entry.win && !entry.win.isDestroyed()) {
+        entry.win.close();
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function handlePopoutSetAlwaysOnTop(args = {}) {
+  const entry = popoutWindows.get(String(args.id || ''));
+  if (!entry || !entry.win || entry.win.isDestroyed()) return false;
+  const next = Boolean(args.enabled);
+  entry.win.setAlwaysOnTop(next, 'floating');
+  return next;
+}
+
+function handlePopoutToggleFullscreen(args = {}) {
+  const entry = popoutWindows.get(String(args.id || ''));
+  if (!entry || !entry.win || entry.win.isDestroyed()) return false;
+  const next = !entry.win.isFullScreen();
+  entry.win.setFullScreen(next);
+  return next;
+}
+
+function handlePopoutAdjustWidth(args = {}) {
+  const entry = popoutWindows.get(String(args.id || ''));
+  if (!entry || !entry.win || entry.win.isDestroyed()) return null;
+  if (entry.win.isMaximized() || entry.win.isFullScreen()) return null;
+  const delta = Math.round(Number(args.delta) || 0);
+  if (!delta) return null;
+  const b = entry.win.getBounds();
+  const wa = screen.getDisplayMatching(b).workArea;
+  const nextW = Math.max(460, Math.min(wa.width, b.width + delta));
+  const nextX = Math.max(wa.x, Math.min(wa.x + wa.width - nextW, b.x));
+  entry.win.setBounds({ x: nextX, y: b.y, width: nextW, height: b.height }, false);
+  return null;
+}
+
+function handlePopoutReturnToMain(args = {}) {
+  const id = String(args.id || '');
+  const entry = popoutWindows.get(id);
+  const s = entry?.session;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    if (s) {
+      // Do NOT close the popout immediately — mainWindow closes it on its first decoded frame for a zero-gap handoff!
+      emitToWindow(mainWindow, 'popout-return-to-main', {
+        id,
+        channel_login: s.channel_login,
+        channel_name: s.channel_name,
+        channel_id: s.channel_id,
+        title: s.title,
+        game_name: s.game_name,
+        avatar_url: s.avatar_url,
+        viewer_count: s.viewer_count || 0,
+        started_at: s.started_at || null,
+        audio_only: Boolean(args.audio_only ?? s.audio_only ?? false),
+      });
+      return null;
+    }
+  }
+  if (entry && entry.win && !entry.win.isDestroyed()) {
+    entry.win.close();
   }
   return null;
 }
@@ -1088,6 +1337,30 @@ ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
         auxAttributes: gpuInfo?.auxAttributes || null,
       };
     }
+    case 'open_stream_popout':
+      return handleOpenStreamPopout(args);
+    case 'get_popout_session':
+      return popoutWindows.get(String(args.id || ''))?.session || null;
+    case 'list_stream_popouts':
+      return Array.from(popoutWindows.values()).map((e) => ({
+        id: e.session.id,
+        channel_login: e.session.channel_login,
+        channel_name: e.session.channel_name,
+      }));
+    case 'popout_handoff_ready':
+      return handlePopoutHandoffReady(args);
+    case 'focus_stream_popout':
+      return handleFocusStreamPopout(args);
+    case 'close_stream_popout':
+      return handleCloseStreamPopout(args);
+    case 'popout_set_always_on_top':
+      return handlePopoutSetAlwaysOnTop(args);
+    case 'popout_toggle_fullscreen':
+      return handlePopoutToggleFullscreen(args);
+    case 'popout_adjust_width':
+      return handlePopoutAdjustWidth(args);
+    case 'popout_return_to_main':
+      return handlePopoutReturnToMain(args);
     case 'check_app_update':
       return handleCheckAppUpdate(args);
     case 'download_and_install_update':

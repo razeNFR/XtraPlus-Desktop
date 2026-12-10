@@ -14,8 +14,8 @@
 !macro customHeader
   ShowInstDetails show
   !ifndef BUILD_UNINSTALLER
-    LangString XTRA_WELCOME_TITLE ${LANG_FRENCH} "Bienvenue dans l'installation de XtraPlus-Desktop"
-    LangString XTRA_WELCOME_TEXT ${LANG_FRENCH} "Cet assistant va installer XtraPlus-Desktop sur votre ordinateur.$\r$\n$\r$\nVous pourrez choisir librement le dossier d'installation ainsi que les raccourcis à créer (Bureau et Menu Démarrer).$\r$\n$\r$\nCliquez sur Suivant pour continuer."
+    LangString XTRA_WELCOME_TITLE ${LANG_FRENCH} "Bienvenue dans XtraPlus-Desktop v${VERSION}"
+    LangString XTRA_WELCOME_TEXT ${LANG_FRENCH} "Cet assistant va installer XtraPlus-Desktop v${VERSION} sur votre ordinateur.$\r$\n$\r$\nVous pourrez choisir librement le dossier d'installation ainsi que les raccourcis à créer (Bureau et Menu Démarrer).$\r$\n$\r$\nCliquez sur Suivant pour continuer."
     LangString XTRA_SC_HEADER_TITLE ${LANG_FRENCH} "Options de raccourcis"
     LangString XTRA_SC_HEADER_SUB ${LANG_FRENCH} "Choisissez où créer les raccourcis de XtraPlus-Desktop."
     LangString XTRA_SC_INTRO ${LANG_FRENCH} "Sélectionnez les raccourcis à créer lors de l'installation :"
@@ -30,8 +30,8 @@
     LangString XTRA_LOG_SC_DESK ${LANG_FRENCH} "Création du raccourci sur le Bureau..."
     LangString XTRA_LOG_DONE ${LANG_FRENCH} "Installation de XtraPlus-Desktop terminée !"
 
-    LangString XTRA_WELCOME_TITLE ${LANG_ENGLISH} "Welcome to XtraPlus-Desktop Setup"
-    LangString XTRA_WELCOME_TEXT ${LANG_ENGLISH} "This wizard will install XtraPlus-Desktop on your computer.$\r$\n$\r$\nYou will be able to choose the installation folder and which shortcuts to create (Desktop and Start Menu).$\r$\n$\r$\nClick Next to continue."
+    LangString XTRA_WELCOME_TITLE ${LANG_ENGLISH} "Welcome to XtraPlus-Desktop v${VERSION}"
+    LangString XTRA_WELCOME_TEXT ${LANG_ENGLISH} "This wizard will install XtraPlus-Desktop v${VERSION} on your computer.$\r$\n$\r$\nYou will be able to choose the installation folder and which shortcuts to create (Desktop and Start Menu).$\r$\n$\r$\nClick Next to continue."
     LangString XTRA_SC_HEADER_TITLE ${LANG_ENGLISH} "Shortcut Options"
     LangString XTRA_SC_HEADER_SUB ${LANG_ENGLISH} "Choose where to create XtraPlus-Desktop shortcuts."
     LangString XTRA_SC_INTRO ${LANG_ENGLISH} "Select the shortcuts you want to create during installation:"
