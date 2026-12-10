@@ -1,0 +1,830 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdblockMode {
+    /// Continuous shadow HLS stream splicing (H.264 1080p60 smooth, zero reloads)
+    SwapPlus,
+    /// Classic backup player swap (VAFT-style, preserves 1440p/4K HEVC on main)
+    Swap,
+    /// Ongoing live CDN VOD (`index-dvr.m3u8`, ~30s behind live, zero server ads, 1440p/4K)
+    Vod,
+    /// Route playlists through configured HTTP/HTTPS/SOCKS/Custom proxies
+    Proxy,
+    /// Direct Twitch playback without adblock
+    Off,
+}
+
+impl Default for AdblockMode {
+    fn default() -> Self {
+        Self::Swap
+    }
+}
+
+impl AdblockMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SwapPlus => "Swap+ (Shadow HLS)",
+            Self::Swap => "Swap / VAFT",
+            Self::Vod => "Adblock (VOD)",
+            Self::Proxy => "Proxy",
+            Self::Off => "Désactivé",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::SwapPlus => "Swap+",
+            Self::Swap => "Swap",
+            Self::Vod => "VOD",
+            Self::Proxy => "Proxy",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[Self::SwapPlus, Self::Swap, Self::Vod, Self::Proxy, Self::Off]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HwDecMode {
+    /// Automatically picks D3D11VA / DXVA2 when supported and falls back safely to dav1d/CPU
+    AutoSafe,
+    /// Force Direct3D 11 Video Acceleration
+    D3d11va,
+    /// Pure CPU decoding (fallback for broken drivers)
+    Software,
+}
+
+impl Default for HwDecMode {
+    fn default() -> Self {
+        Self::AutoSafe
+    }
+}
+
+impl HwDecMode {
+    pub fn mpv_value(&self) -> &'static str {
+        match self {
+            Self::AutoSafe => "auto-safe",
+            Self::D3d11va => "d3d11va",
+            Self::Software => "no",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AutoSafe => "Auto-Safe (D3D11VA + fallback CPU)",
+            Self::D3d11va => "D3D11VA (GPU forcé)",
+            Self::Software => "Logiciel (CPU)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BufferPreset {
+    Default,
+    Stability,
+    LowLatency,
+    Custom,
+}
+
+impl Default for BufferPreset {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BufferConfig {
+    pub preset: BufferPreset,
+    pub cache_secs: f64,
+    pub live_target_offset_ms: u32,
+    pub proxy_timeout_ms: u32,
+}
+
+impl Default for BufferConfig {
+    fn default() -> Self {
+        Self {
+            preset: BufferPreset::Default,
+            cache_secs: 15.0,
+            live_target_offset_ms: 2500,
+            proxy_timeout_ms: 3000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppThemeMode {
+    DarkViolet,
+    Tinted,
+    Amoled,
+    Light,
+}
+
+impl Default for AppThemeMode {
+    fn default() -> Self {
+        Self::DarkViolet
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentColor {
+    Violet,
+    Indigo,
+    Blue,
+    Cyan,
+    Teal,
+    Emerald,
+    Lime,
+    Amber,
+    Orange,
+    Red,
+    Rose,
+    Silver,
+    Custom,
+}
+
+impl Default for AccentColor {
+    fn default() -> Self {
+        Self::Violet
+    }
+}
+
+impl AccentColor {
+    pub fn rgb(&self) -> [f32; 3] {
+        match self {
+            Self::Violet => [0.569, 0.275, 1.0],
+            Self::Indigo => [0.388, 0.400, 0.945],
+            Self::Blue => [0.231, 0.510, 0.965],
+            Self::Cyan => [0.055, 0.647, 0.914],
+            Self::Teal => [0.078, 0.722, 0.651],
+            Self::Emerald => [0.063, 0.725, 0.506],
+            Self::Lime => [0.518, 0.800, 0.086],
+            Self::Amber => [0.961, 0.620, 0.043],
+            Self::Orange => [0.976, 0.451, 0.086],
+            Self::Red => [0.937, 0.267, 0.267],
+            Self::Rose => [0.957, 0.247, 0.369],
+            Self::Silver => [0.580, 0.639, 0.722],
+            Self::Custom => [0.569, 0.275, 1.0],
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Violet => "Violet",
+            Self::Indigo => "Indigo",
+            Self::Blue => "Bleu",
+            Self::Cyan => "Cyan",
+            Self::Teal => "Turquoise",
+            Self::Emerald => "Émeraude",
+            Self::Lime => "Citron",
+            Self::Amber => "Ambre",
+            Self::Orange => "Orange",
+            Self::Red => "Rouge",
+            Self::Rose => "Rose",
+            Self::Silver => "Argent",
+            Self::Custom => "Personnalisée",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Violet,
+            Self::Indigo,
+            Self::Blue,
+            Self::Cyan,
+            Self::Teal,
+            Self::Emerald,
+            Self::Lime,
+            Self::Amber,
+            Self::Orange,
+            Self::Red,
+            Self::Rose,
+            Self::Silver,
+            Self::Custom,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatPlacement {
+    Right,
+    Left,
+    Hidden,
+}
+
+impl Default for ChatPlacement {
+    fn default() -> Self {
+        Self::Right
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_chat_delay_mode() -> u8 {
+    1
+}
+
+fn default_video_engine() -> String {
+    "mpv".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerConfig {
+    pub hwdec: HwDecMode,
+    pub supported_codecs: String,
+    pub default_quality: String,
+    pub include_token_for_streams: bool,
+    pub audio_compressor: bool,
+    pub volume_percent: f64,
+    pub per_streamer_volume: bool,
+    pub wheel_volume_step: f64,
+    pub live_dvr_enabled: bool,
+    pub sub_only_vod_bypass: bool,
+    pub dmca_vod_audio_recovery: bool,
+    pub sync_vod_history: bool,
+    pub exclude_lives_from_continue_watching: bool,
+    pub free_zoom_enabled: bool,
+    pub show_adblock_badge: bool,
+    pub hide_screen_during_ads: bool,
+    #[serde(default = "default_true")]
+    pub low_latency_mode: bool,
+    #[serde(default = "default_true")]
+    pub hover_video_preview: bool,
+    #[serde(default = "default_true")]
+    pub hud_show_dvr_skip: bool,
+    #[serde(default = "default_true")]
+    pub hud_show_quality: bool,
+    #[serde(default = "default_true")]
+    pub hud_show_clip: bool,
+    #[serde(default = "default_true")]
+    pub hud_show_screenshot: bool,
+    #[serde(default = "default_true")]
+    pub hud_show_pip: bool,
+    #[serde(default = "default_true")]
+    pub hud_show_theatre: bool,
+    #[serde(default)]
+    pub audio_boost_200: bool,
+    /// Video playback engine: `"mpv"` (native embedded libmpv D3D11, 1440p/4K HEVC & AV1 without Windows extensions) or `"webview"` (fallback HTML5/hls.js)
+    #[serde(default = "default_video_engine")]
+    pub video_engine: String,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            hwdec: HwDecMode::AutoSafe,
+            supported_codecs: "av1,h265,h264".to_string(),
+            default_quality: "best".to_string(),
+            include_token_for_streams: true,
+            audio_compressor: false,
+            volume_percent: 80.0,
+            per_streamer_volume: true,
+            wheel_volume_step: 5.0,
+            live_dvr_enabled: true,
+            sub_only_vod_bypass: true,
+            dmca_vod_audio_recovery: true,
+            sync_vod_history: true,
+            exclude_lives_from_continue_watching: true,
+            free_zoom_enabled: true,
+            show_adblock_badge: true,
+            hide_screen_during_ads: false,
+            low_latency_mode: true,
+            hover_video_preview: true,
+            hud_show_dvr_skip: true,
+            hud_show_quality: true,
+            hud_show_clip: true,
+            hud_show_screenshot: true,
+            hud_show_pip: true,
+            hud_show_theatre: true,
+            audio_boost_200: false,
+            video_engine: default_video_engine(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatConfig {
+    pub placement: ChatPlacement,
+    pub width_px: f32,
+    pub font_size: f32,
+    pub emote_size: f32,
+    pub split_chat: bool,
+    pub timestamps: bool,
+    pub bold_usernames: bool,
+    pub readable_username_colors: bool,
+    pub enable_7tv: bool,
+    pub enable_7tv_paints: bool,
+    pub enable_7tv_live_updates: bool,
+    pub enable_bttv: bool,
+    pub enable_ffz: bool,
+    pub zero_width_emotes: bool,
+    pub animated_emotes: bool,
+    pub show_deleted_messages: bool,
+    pub hide_bots: bool,
+    pub anti_spam_collapse: bool,
+    pub slow_rate_per_sec: u8,
+    #[serde(default = "default_chat_delay_mode")]
+    pub delay_mode: u8,
+    pub delay_seconds: u8,
+    pub max_messages: usize,
+    pub auto_claim_channel_points: bool,
+    pub auto_claim_drops: bool,
+    pub show_polls_predictions: bool,
+    #[serde(default = "default_true")]
+    pub show_pinned_messages: bool,
+    pub auto_switch_raids: bool,
+    pub recent_messages_enabled: bool,
+    pub recent_messages_url: String,
+    pub blocked_users: Vec<String>,
+    pub blocked_keywords: Vec<String>,
+    pub highlighted_users: Vec<String>,
+    #[serde(default)]
+    pub highlight_keywords: Vec<String>,
+    #[serde(default = "default_true")]
+    pub show_reply_threads: bool,
+    #[serde(default)]
+    pub reverse_order: bool,
+    #[serde(default)]
+    pub anonymous_mode: bool,
+    #[serde(default = "default_true")]
+    pub highlight_roles: bool,
+    #[serde(default)]
+    pub timestamps_seconds: bool,
+    #[serde(default = "default_hover_pause_mode")]
+    pub hover_pause_mode: String,
+    #[serde(default = "default_true")]
+    pub input_history_enabled: bool,
+    #[serde(default)]
+    pub double_click_reply: bool,
+    #[serde(default)]
+    pub hide_clutter_badges: bool,
+    #[serde(default)]
+    pub hide_system_notices: bool,
+    #[serde(default)]
+    pub hide_announcements: bool,
+    #[serde(default = "default_true")]
+    pub highlight_mentions_red: bool,
+    #[serde(default)]
+    pub sound_on_mention: bool,
+    #[serde(default = "default_true")]
+    pub show_bot_badge: bool,
+    #[serde(default = "default_split_chat_color")]
+    pub split_chat_color: String,
+    #[serde(default = "default_highlight_color")]
+    pub highlight_color: String,
+    #[serde(default = "default_normal_str")]
+    pub message_density: String,
+    #[serde(default = "default_true")]
+    pub show_hype_train: bool,
+}
+
+fn default_normal_str() -> String {
+    "normal".to_string()
+}
+
+fn default_hover_pause_mode() -> String {
+    "leave".to_string()
+}
+
+fn default_split_chat_color() -> String {
+    "#201c2e".to_string()
+}
+
+fn default_highlight_color() -> String {
+    "#9146ff".to_string()
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            placement: ChatPlacement::Right,
+            width_px: 340.0,
+            font_size: 13.5,
+            emote_size: 28.0,
+            split_chat: true,
+            timestamps: false,
+            bold_usernames: true,
+            readable_username_colors: true,
+            enable_7tv: true,
+            enable_7tv_paints: true,
+            enable_7tv_live_updates: true,
+            enable_bttv: true,
+            enable_ffz: true,
+            zero_width_emotes: true,
+            animated_emotes: true,
+            show_deleted_messages: true,
+            hide_bots: false,
+            anti_spam_collapse: false,
+            slow_rate_per_sec: 0,
+            delay_mode: 1,
+            delay_seconds: 5,
+            max_messages: 600,
+            auto_claim_channel_points: true,
+            auto_claim_drops: true,
+            show_polls_predictions: true,
+            show_pinned_messages: true,
+            auto_switch_raids: false,
+            recent_messages_enabled: true,
+            recent_messages_url: "https://recent-messages.robotty.de/api/v2/recent-messages/$channel".to_string(),
+            blocked_users: Vec::new(),
+            blocked_keywords: Vec::new(),
+            highlighted_users: Vec::new(),
+            highlight_keywords: Vec::new(),
+            show_reply_threads: true,
+            reverse_order: false,
+            anonymous_mode: false,
+            highlight_roles: true,
+            timestamps_seconds: false,
+            hover_pause_mode: default_hover_pause_mode(),
+            input_history_enabled: true,
+            double_click_reply: false,
+            hide_clutter_badges: false,
+            hide_system_notices: false,
+            hide_announcements: false,
+            highlight_mentions_red: true,
+            sound_on_mention: false,
+            show_bot_badge: true,
+            split_chat_color: default_split_chat_color(),
+            highlight_color: default_highlight_color(),
+            message_density: default_normal_str(),
+            show_hype_train: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeRowEntry {
+    pub id: String,
+    pub enabled: bool,
+}
+
+fn default_home_rows() -> Vec<HomeRowEntry> {
+    vec![
+        HomeRowEntry { id: "followed".into(), enabled: true },
+        HomeRowEntry { id: "favorites".into(), enabled: false },
+        HomeRowEntry { id: "multistreams".into(), enabled: true },
+        HomeRowEntry { id: "resume".into(), enabled: true },
+        HomeRowEntry { id: "recommended".into(), enabled: true },
+        HomeRowEntry { id: "popular".into(), enabled: true },
+        HomeRowEntry { id: "recent_channels".into(), enabled: true },
+        HomeRowEntry { id: "followed_videos".into(), enabled: true },
+        HomeRowEntry { id: "followed_clips".into(), enabled: false },
+        HomeRowEntry { id: "games".into(), enabled: true },
+        HomeRowEntry { id: "offline_channels".into(), enabled: false },
+        HomeRowEntry { id: "stats".into(), enabled: true },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    pub language: String,
+    pub theme: AppThemeMode,
+    pub accent: AccentColor,
+    pub sidebar_collapsed: bool,
+    pub grid_columns: u8,
+    pub show_stream_language_badge: bool,
+    pub live_notifications_enabled: bool,
+    pub preferred_languages: Vec<String>,
+    pub hidden_categories: Vec<String>,
+    #[serde(default = "default_true")]
+    pub debug_logs_enabled: bool,
+    #[serde(default)]
+    pub sidebar_hide_offline: bool,
+    #[serde(default)]
+    pub sidebar_always_expanded: bool,
+    #[serde(default)]
+    pub sidebar_hide_recommended: bool,
+    #[serde(default)]
+    pub sidebar_hide_similar: bool,
+    #[serde(default = "default_sidebar_sort")]
+    pub sidebar_sort: String,
+    #[serde(default)]
+    pub notified_channels: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sidebar_hover_preview: bool,
+    #[serde(default = "default_custom_accent_hex")]
+    pub custom_accent_hex: String,
+    #[serde(default = "default_normal_str")]
+    pub card_density: String,
+    #[serde(default = "default_ui_radius")]
+    pub ui_radius: String,
+    #[serde(default = "default_startup_page")]
+    pub startup_page: String,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default = "default_home_rows")]
+    pub home_rows: Vec<HomeRowEntry>,
+    #[serde(default = "default_true")]
+    pub sidebar_show_streaks_hype: bool,
+    #[serde(default)]
+    pub hidden_nav_tabs: Vec<String>,
+}
+
+fn default_custom_accent_hex() -> String {
+    "#9146ff".to_string()
+}
+
+fn default_ui_radius() -> String {
+    "modern".to_string()
+}
+
+fn default_startup_page() -> String {
+    "dashboard".to_string()
+}
+
+fn default_sidebar_sort() -> String {
+    "viewers".to_string()
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: "auto".to_string(),
+            theme: AppThemeMode::DarkViolet,
+            accent: AccentColor::Violet,
+            sidebar_collapsed: false,
+            grid_columns: 4,
+            show_stream_language_badge: true,
+            live_notifications_enabled: true,
+            preferred_languages: vec!["auto".to_string()],
+            hidden_categories: Vec::new(),
+            debug_logs_enabled: true,
+            sidebar_hide_offline: false,
+            sidebar_always_expanded: false,
+            sidebar_hide_recommended: false,
+            sidebar_hide_similar: false,
+            sidebar_sort: default_sidebar_sort(),
+            notified_channels: Vec::new(),
+            sidebar_hover_preview: true,
+            custom_accent_hex: default_custom_accent_hex(),
+            card_density: default_normal_str(),
+            ui_radius: default_ui_radius(),
+            startup_page: default_startup_page(),
+            reduced_motion: false,
+            home_rows: default_home_rows(),
+            sidebar_show_streaks_hype: true,
+            hidden_nav_tabs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HlsProxyEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    pub url_template: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+pub fn default_builtin_hls_proxies() -> Vec<HlsProxyEntry> {
+    [
+        ("luminous-eu", "Luminous EU", "EU", "eu.luminous.dev/live/$channel", true),
+        ("luminous-eu2", "Luminous EU 2", "EU", "eu2.luminous.dev/live/$channel", true),
+        ("luminous-eu3", "Luminous EU 3", "EU", "eu3.luminous.dev/live/$channel", true),
+        ("luminous-as", "Luminous AS", "AS", "as.luminous.dev/live/$channel", true),
+        ("nadeko", "Nadeko", "EU", "twitch-al.nadeko.net/live/$channel", true),
+        ("perfprod-eu", "PerfProd EU", "EU", "lb-eu.cdn-perfprod.com/live/$channel", true),
+        ("perfprod-eu2", "PerfProd EU 2", "EU", "lb-eu2.cdn-perfprod.com/live/$channel", true),
+        ("perfprod-eu3", "PerfProd EU 3", "EU", "lb-eu3.cdn-perfprod.com/live/$channel", true),
+        ("perfprod-eu4", "PerfProd EU 4", "EU", "lb-eu4.cdn-perfprod.com/live/$channel", true),
+        ("perfprod-eu5", "PerfProd EU 5", "EU", "lb-eu5.cdn-perfprod.com/live/$channel", true),
+        ("perfprod-na", "PerfProd NA", "NA", "lb-na.cdn-perfprod.com/live/$channel", false),
+        ("perfprod-sa", "PerfProd SA", "SA", "lb-sa.cdn-perfprod.com/live/$channel", false),
+        ("perfprod-as", "PerfProd AS", "AS", "lb-as.cdn-perfprod.com/live/$channel", false),
+    ]
+    .into_iter()
+    .map(|(id, name, region, url, enabled)| HlsProxyEntry {
+        id: id.to_string(),
+        name: name.to_string(),
+        region: region.to_string(),
+        url_template: url.to_string(),
+        enabled,
+        builtin: true,
+    })
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetProxyEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_net_proxy_protocol")]
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+fn default_net_proxy_protocol() -> String {
+    "http".to_string()
+}
+
+impl NetProxyEntry {
+    pub fn to_proxy_url(&self) -> String {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return String::new();
+        }
+        if host.contains("://") {
+            return host.to_string();
+        }
+        let scheme = match self.protocol.trim().to_ascii_lowercase().as_str() {
+            "https" => "https",
+            "socks5" | "socks" | "socks5h" => "socks5",
+            "socks4" | "socks4a" => "socks4",
+            _ => "http",
+        };
+        let auth = if !self.username.trim().is_empty() {
+            format!("{}:{}@", self.username.trim(), self.password)
+        } else {
+            String::new()
+        };
+        format!("{scheme}://{auth}{host}:{}", self.port)
+    }
+}
+
+pub fn default_builtin_net_proxies() -> Vec<NetProxyEntry> {
+    vec![NetProxyEntry {
+        id: "perfprod-firefox-http".to_string(),
+        name: "PerfProd Firefox HTTP".to_string(),
+        protocol: "http".to_string(),
+        host: "firefox.api.cdn-perfprod.com".to_string(),
+        port: 2023,
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+        builtin: true,
+    }]
+}
+
+fn default_net_proxy_timeout_ms() -> u32 {
+    3500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default = "default_builtin_hls_proxies")]
+    pub hls_proxies: Vec<HlsProxyEntry>,
+    #[serde(default)]
+    pub net_proxy_enabled: bool,
+    #[serde(default)]
+    pub net_proxy_url: String,
+    #[serde(default = "default_builtin_net_proxies")]
+    pub net_proxies: Vec<NetProxyEntry>,
+    #[serde(default = "default_net_proxy_timeout_ms")]
+    pub net_proxy_timeout_ms: u32,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            hls_proxies: default_builtin_hls_proxies(),
+            net_proxy_enabled: false,
+            net_proxy_url: String::new(),
+            net_proxies: default_builtin_net_proxies(),
+            net_proxy_timeout_ms: default_net_proxy_timeout_ms(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn normalize(&mut self) {
+        let builtins = default_builtin_hls_proxies();
+        // Backfill missing friendly names & region tags on existing saved configs
+        for entry in &mut self.hls_proxies {
+            if entry.name.trim().is_empty() || entry.region.trim().is_empty() {
+                if let Some(b) = builtins.iter().find(|b| {
+                    b.id == entry.id || b.url_template.eq_ignore_ascii_case(&entry.url_template)
+                }) {
+                    if entry.name.trim().is_empty() {
+                        entry.name = b.name.clone();
+                    }
+                    if entry.region.trim().is_empty() {
+                        entry.region = b.region.clone();
+                    }
+                } else if entry.name.trim().is_empty() {
+                    let host = entry
+                        .url_template
+                        .trim()
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("Proxy perso");
+                    entry.name = host.to_string();
+                }
+            }
+        }
+        // Auto-add Nadeko if missing from an older config.json (exact XtraPlus addDefaultProxy behavior)
+        let has_nadeko = self
+            .hls_proxies
+            .iter()
+            .any(|p| p.url_template.to_ascii_lowercase().contains("nadeko.net"));
+        if !has_nadeko {
+            if let Some(nadeko) = builtins.into_iter().find(|b| b.id == "nadeko") {
+                let insert_at = self.hls_proxies.len().min(4);
+                self.hls_proxies.insert(insert_at, nadeko);
+            }
+        }
+        // Ensure built-in XtraPlus HTTP proxy (firefox.api.cdn-perfprod.com:2023) is always present
+        if self.net_proxies.is_empty() {
+            self.net_proxies = default_builtin_net_proxies();
+            let legacy = self.net_proxy_url.trim().to_string();
+            if !legacy.is_empty() && !legacy.contains("firefox.api.cdn-perfprod.com") {
+                let (proto, rest) = if let Some((s, r)) = legacy.split_once("://") {
+                    (s.to_ascii_lowercase(), r)
+                } else {
+                    ("http".to_string(), legacy.as_str())
+                };
+                let host_port = rest.rsplit('@').next().unwrap_or(rest).split('/').next().unwrap_or("");
+                let (host, port) = match host_port.rsplit_once(':') {
+                    Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(8080)),
+                    None => (host_port.to_string(), 8080),
+                };
+                if !host.is_empty() {
+                    self.net_proxies.insert(
+                        0,
+                        NetProxyEntry {
+                            id: "migrated-custom".to_string(),
+                            name: format!("Proxy perso ({host})"),
+                            protocol: proto,
+                            host,
+                            port,
+                            username: String::new(),
+                            password: String::new(),
+                            enabled: true,
+                            builtin: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub adblock_mode: AdblockMode,
+    pub buffer: BufferConfig,
+    pub player: PlayerConfig,
+    pub chat: ChatConfig,
+    pub ui: UiConfig,
+    #[serde(default)]
+    pub proxies: ProxyConfig,
+    pub gql_client_id_web: String,
+    pub gql_client_id_android: String,
+    pub active_account_id: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            adblock_mode: AdblockMode::Swap,
+            buffer: BufferConfig::default(),
+            player: PlayerConfig::default(),
+            chat: ChatConfig::default(),
+            ui: UiConfig::default(),
+            proxies: ProxyConfig::default(),
+            gql_client_id_web: "kimne78kx3ncx6brgo4mv6wki5h1ko".to_string(),
+            gql_client_id_android: "kd1unb4b3q4t58fwlpcbzcbnm76a8fp".to_string(),
+            active_account_id: None,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load_or_default(path: &Path) -> Self {
+        let mut cfg: Self = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        cfg.proxies.normalize();
+        cfg
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        std::fs::write(path, json)
+    }
+}

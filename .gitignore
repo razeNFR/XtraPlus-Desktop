@@ -1,0 +1,33 @@
+# Rust build output
+/target/
+/libs/
+
+# Node / Electron build output
+/node_modules/
+/dist/
+/dist-*/
+npm-debug.log*
+
+# Binaries, debug symbols & installer artifacts
+*.exe
+*.dll
+*.pdb
+*.msi
+*.blockmap
+latest.yml
+latest-*.yml
+
+# Runtime logs, databases & portable marker
+*.log
+*.db
+*.db-wal
+*.db-shm
+portable.txt
+
+# Environment & local editor / OS files
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,21 @@
+[package]
+name = "xtra-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xtra-core = { path = "../xtra-core" }
+xtra-twitch = { path = "../xtra-twitch" }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+image = { workspace = true }

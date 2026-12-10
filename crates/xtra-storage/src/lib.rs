@@ -1,0 +1,1013 @@
+use anyhow::Result;
+use chrono::{Datelike, Local, Timelike, Utc};
+use parking_lot::Mutex;
+use rusqlite::{params, Connection};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use xtra_core::*;
+
+#[derive(Clone)]
+pub struct Storage {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Storage {
+    pub fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let storage = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        storage.init_schema()?;
+        Ok(storage)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let storage = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        storage.init_schema()?;
+        Ok(storage)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS accounts (
+                user_id TEXT PRIMARY KEY,
+                login TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                avatar_url TEXT NOT NULL DEFAULT '',
+                code_token TEXT,
+                web_token TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS local_channel_follows (
+                channel_login TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL DEFAULT '',
+                channel_name TEXT NOT NULL,
+                avatar_url TEXT NOT NULL DEFAULT '',
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                notify_live INTEGER NOT NULL DEFAULT 1,
+                added_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_game_follows (
+                game_id TEXT PRIMARY KEY,
+                game_name TEXT NOT NULL,
+                box_art_url TEXT NOT NULL DEFAULT '',
+                added_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS blacklist (
+                kind TEXT NOT NULL, -- 'channel' | 'category'
+                target TEXT NOT NULL,
+                PRIMARY KEY (kind, target)
+            );
+
+            CREATE TABLE IF NOT EXISTS video_positions (
+                video_id TEXT PRIMARY KEY,
+                channel_login TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                position_secs INTEGER NOT NULL,
+                duration_secs INTEGER NOT NULL DEFAULT 0,
+                is_sub_only INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL,
+                channel_login TEXT NOT NULL,
+                title TEXT NOT NULL,
+                position_secs INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS recent_searches (
+                query TEXT PRIMARY KEY,
+                searched_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS streamer_volumes (
+                channel_login TEXT PRIMARY KEY,
+                volume_percent REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS multistream_groups (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                channels_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_proxies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                region TEXT NOT NULL,
+                url_template TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 100,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                builtin INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS stream_proxies (
+                id TEXT PRIMARY KEY,
+                protocol TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                username TEXT,
+                password TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+
+            -- Stats (XtraPlus + Twitch Guard Dashboard)
+            CREATE TABLE IF NOT EXISTS stats_totals (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                watch_time_ms INTEGER NOT NULL DEFAULT 0,
+                bandwidth_bytes INTEGER NOT NULL DEFAULT 0,
+                ads_blocked_breaks INTEGER NOT NULL DEFAULT 0,
+                ad_pubs_blocked INTEGER NOT NULL DEFAULT 0,
+                ads_blocked_ms INTEGER NOT NULL DEFAULT 0,
+                chat_messages_sent INTEGER NOT NULL DEFAULT 0,
+                streams_opened INTEGER NOT NULL DEFAULT 0,
+                proxy_tests_run INTEGER NOT NULL DEFAULT 0,
+                channel_points_claimed INTEGER NOT NULL DEFAULT 0,
+                channel_points_chests INTEGER NOT NULL DEFAULT 0,
+                dmca_audio_recovered_ms INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO stats_totals (id) VALUES (1);
+
+            CREATE TABLE IF NOT EXISTS stats_streamers (
+                channel_login TEXT PRIMARY KEY,
+                channel_name TEXT NOT NULL,
+                watch_ms INTEGER NOT NULL DEFAULT 0,
+                bandwidth_bytes INTEGER NOT NULL DEFAULT 0,
+                messages_sent INTEGER NOT NULL DEFAULT 0,
+                ads_blocked_breaks INTEGER NOT NULL DEFAULT 0,
+                ad_pubs_blocked INTEGER NOT NULL DEFAULT 0,
+                ads_blocked_ms INTEGER NOT NULL DEFAULT 0,
+                main_proxy TEXT,
+                last_seen_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_categories (
+                game_name TEXT PRIMARY KEY,
+                watch_ms INTEGER NOT NULL DEFAULT 0,
+                last_seen_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_hourly (
+                day_key TEXT NOT NULL,
+                hour INTEGER NOT NULL,
+                watch_ms INTEGER NOT NULL DEFAULT 0,
+                bandwidth_bytes INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (day_key, hour)
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                channel_login TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_daily (
+                day_key TEXT PRIMARY KEY,
+                watch_ms INTEGER NOT NULL DEFAULT 0,
+                bandwidth_bytes INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_heatmap (
+                weekday INTEGER NOT NULL,
+                hour INTEGER NOT NULL,
+                watch_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (weekday, hour)
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_ad_breaks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ms INTEGER NOT NULL,
+                channel_login TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                pubs_count INTEGER NOT NULL DEFAULT 1,
+                midroll INTEGER NOT NULL DEFAULT 1,
+                engine TEXT NOT NULL,
+                quality TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                channel_login TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS stats_proxies (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                region TEXT NOT NULL,
+                usage_count INTEGER NOT NULL DEFAULT 0,
+                success_count INTEGER NOT NULL DEFAULT 0,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                last_live_latency_ms INTEGER,
+                score INTEGER NOT NULL DEFAULT 50,
+                quarantined_until_ms INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS app_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ms INTEGER NOT NULL,
+                level TEXT NOT NULL,
+                category TEXT NOT NULL,
+                message TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    // --- Accounts ---
+    pub fn upsert_account(&self, acc: &AccountInfo) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO accounts (user_id, login, display_name, avatar_url, code_token, web_token)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(user_id) DO UPDATE SET
+               login=excluded.login,
+               display_name=excluded.display_name,
+               avatar_url=excluded.avatar_url,
+               code_token=COALESCE(excluded.code_token, accounts.code_token),
+               web_token=COALESCE(excluded.web_token, accounts.web_token)",
+            params![
+                acc.user_id,
+                acc.login,
+                acc.display_name,
+                acc.avatar_url,
+                acc.code_token,
+                acc.web_token
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountInfo>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, login, display_name, avatar_url, code_token, web_token FROM accounts",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(AccountInfo {
+                    user_id: r.get(0)?,
+                    login: r.get(1)?,
+                    display_name: r.get(2)?,
+                    avatar_url: r.get(3)?,
+                    code_token: r.get(4)?,
+                    web_token: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn update_account_avatar(&self, user_id: &str, display_name: &str, avatar_url: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE accounts SET display_name = ?1, avatar_url = ?2 WHERE user_id = ?3",
+            params![display_name, avatar_url, user_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_account_token(&self, user_id: &str, kind: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        match kind {
+            "web" => conn.execute("UPDATE accounts SET web_token = NULL WHERE user_id = ?1", params![user_id])?,
+            "code" => conn.execute("UPDATE accounts SET code_token = NULL WHERE user_id = ?1", params![user_id])?,
+            _ => conn.execute("DELETE FROM accounts WHERE user_id = ?1", params![user_id])?,
+        };
+        // Remove account if both tokens are cleared
+        conn.execute(
+            "DELETE FROM accounts WHERE user_id = ?1 AND web_token IS NULL AND code_token IS NULL",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
+    // --- Local Follows & Favorites ---
+    pub fn follow_channel_local(
+        &self,
+        login: &str,
+        channel_id: &str,
+        name: &str,
+        avatar_url: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO local_channel_follows (channel_login, channel_id, channel_name, avatar_url, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(channel_login) DO UPDATE SET channel_name=excluded.channel_name, avatar_url=excluded.avatar_url",
+            params![login.to_lowercase(), channel_id, name, avatar_url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn unfollow_channel_local(&self, login: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM local_channel_follows WHERE channel_login = ?1",
+            params![login.to_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_favorite_channel(&self, login: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let lower = login.to_lowercase();
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT is_favorite FROM local_channel_follows WHERE channel_login = ?1",
+                params![&lower],
+                |r| r.get(0),
+            )
+            .ok();
+        let next = match current {
+            Some(v) => if v == 0 { 1 } else { 0 },
+            None => {
+                let now = Utc::now().timestamp_millis();
+                conn.execute(
+                    "INSERT INTO local_channel_follows (channel_login, channel_name, is_favorite, added_at_ms) VALUES (?1, ?2, 1, ?3)",
+                    params![&lower, login, now],
+                )?;
+                return Ok(true);
+            }
+        };
+        conn.execute(
+            "UPDATE local_channel_follows SET is_favorite = ?1 WHERE channel_login = ?2",
+            params![next, &lower],
+        )?;
+        Ok(next == 1)
+    }
+
+    pub fn list_local_follows(&self) -> Result<Vec<(String, String, bool)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT channel_login, channel_name, is_favorite FROM local_channel_follows ORDER BY is_favorite DESC, channel_name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // --- Per-streamer Volume (Twitch Guard) ---
+    pub fn get_streamer_volume(&self, login: &str) -> Option<f64> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT volume_percent FROM streamer_volumes WHERE channel_login = ?1",
+            params![login.to_lowercase()],
+            |r| r.get(0),
+        )
+        .ok()
+    }
+
+    pub fn set_streamer_volume(&self, login: &str, volume: f64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO streamer_volumes (channel_login, volume_percent) VALUES (?1, ?2)
+             ON CONFLICT(channel_login) DO UPDATE SET volume_percent=excluded.volume_percent",
+            params![login.to_lowercase(), volume],
+        )?;
+        Ok(())
+    }
+
+    // --- Multi-Stream Groups ---
+    pub fn save_multistream_group(&self, group: &MultiStreamGroup) -> Result<()> {
+        let conn = self.conn.lock();
+        let json = serde_json::to_string(&group.channel_logins)?;
+        conn.execute(
+            "INSERT INTO multistream_groups (id, label, channels_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET label=excluded.label, channels_json=excluded.channels_json",
+            params![group.id, group.label, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_multistream_groups(&self) -> Result<Vec<MultiStreamGroup>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT id, label, channels_json FROM multistream_groups")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let json: String = r.get(2)?;
+                let channels: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+                Ok(MultiStreamGroup {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    channel_logins: channels,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_multistream_group(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM multistream_groups WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- Statistics Recording (Low-overhead incremental updates) ---
+    pub fn record_category_watch_ms(&self, game_name: &str, delta_ms: u64) -> Result<()> {
+        let clean = game_name.trim();
+        if clean.is_empty() || delta_ms == 0 || clean.eq_ignore_ascii_case("vod") {
+            return Ok(());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO stats_categories (game_name, watch_ms, last_seen_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(game_name) DO UPDATE SET
+               watch_ms = stats_categories.watch_ms + excluded.watch_ms,
+               last_seen_ms = excluded.last_seen_ms",
+            params![clean, delta_ms as i64, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_watch_tick(
+        &self,
+        channel_login: &str,
+        channel_name: &str,
+        delta_ms: u64,
+        delta_bytes: u64,
+        proxy_name: Option<&str>,
+    ) -> Result<()> {
+        if delta_ms == 0 && delta_bytes == 0 {
+            return Ok(());
+        }
+        let now_local = Local::now();
+        let now_ms = Utc::now().timestamp_millis();
+        let day_key = now_local.format("%Y-%m-%d").to_string();
+        let weekday = now_local.weekday().num_days_from_monday() as i64;
+        let hour = now_local.hour() as i64;
+        let login = channel_login.to_lowercase();
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE stats_totals SET watch_time_ms = watch_time_ms + ?1, bandwidth_bytes = bandwidth_bytes + ?2 WHERE id = 1",
+            params![delta_ms as i64, delta_bytes as i64],
+        )?;
+        conn.execute(
+            "INSERT INTO stats_streamers (channel_login, channel_name, watch_ms, bandwidth_bytes, main_proxy, last_seen_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(channel_login) DO UPDATE SET
+               channel_name = excluded.channel_name,
+               watch_ms = stats_streamers.watch_ms + excluded.watch_ms,
+               bandwidth_bytes = stats_streamers.bandwidth_bytes + excluded.bandwidth_bytes,
+               main_proxy = COALESCE(excluded.main_proxy, stats_streamers.main_proxy),
+               last_seen_ms = excluded.last_seen_ms",
+            params![login, channel_name, delta_ms as i64, delta_bytes as i64, proxy_name, now_ms],
+        )?;
+        conn.execute(
+            "INSERT INTO stats_daily (day_key, watch_ms, bandwidth_bytes) VALUES (?1, ?2, ?3)
+             ON CONFLICT(day_key) DO UPDATE SET
+               watch_ms = stats_daily.watch_ms + excluded.watch_ms,
+               bandwidth_bytes = stats_daily.bandwidth_bytes + excluded.bandwidth_bytes",
+            params![day_key, delta_ms as i64, delta_bytes as i64],
+        )?;
+        conn.execute(
+            "INSERT INTO stats_hourly (day_key, hour, watch_ms, bandwidth_bytes) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(day_key, hour) DO UPDATE SET
+               watch_ms = stats_hourly.watch_ms + excluded.watch_ms,
+               bandwidth_bytes = stats_hourly.bandwidth_bytes + excluded.bandwidth_bytes",
+            params![day_key, hour, delta_ms as i64, delta_bytes as i64],
+        )?;
+        conn.execute(
+            "INSERT INTO stats_heatmap (weekday, hour, watch_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(weekday, hour) DO UPDATE SET watch_ms = stats_heatmap.watch_ms + excluded.watch_ms",
+            params![weekday, hour, delta_ms as i64],
+        )?;
+
+        // Maintain continuous watch sessions (extend last session if < 5 min gap)
+        let last_sess: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, end_ms FROM stats_sessions ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((sid, last_end)) = last_sess {
+            if (now_ms - last_end).abs() <= 5 * 60 * 1000 {
+                let _ = conn.execute(
+                    "UPDATE stats_sessions SET end_ms = ?1, duration_ms = duration_ms + ?2, channel_login = ?3 WHERE id = ?4",
+                    params![now_ms, delta_ms as i64, &login, sid],
+                );
+            } else {
+                let _ = conn.execute(
+                    "INSERT INTO stats_sessions (start_ms, end_ms, duration_ms, channel_login) VALUES (?1, ?2, ?3, ?4)",
+                    params![now_ms - delta_ms as i64, now_ms, delta_ms as i64, &login],
+                );
+            }
+        } else {
+            let _ = conn.execute(
+                "INSERT INTO stats_sessions (start_ms, end_ms, duration_ms, channel_login) VALUES (?1, ?2, ?3, ?4)",
+                params![now_ms - delta_ms as i64, now_ms, delta_ms as i64, &login],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn record_stream_opened(&self, channel_login: &str, channel_name: &str) -> Result<()> {
+        let now_ms = Utc::now().timestamp_millis();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE stats_totals SET streams_opened = streams_opened + 1 WHERE id = 1",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO stats_streamers (channel_login, channel_name, last_seen_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(channel_login) DO UPDATE SET channel_name=excluded.channel_name, last_seen_ms=excluded.last_seen_ms",
+            params![channel_login.to_lowercase(), channel_name, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_ad_break(&self, rec: &AdBreakRecord) -> Result<()> {
+        let login = rec.channel_login.to_lowercase();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO stats_ad_breaks (timestamp_ms, channel_login, duration_ms, pubs_count, midroll, engine, quality)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                rec.timestamp_ms,
+                &login,
+                rec.duration_ms as i64,
+                rec.pubs_count as i64,
+                if rec.midroll { 1 } else { 0 },
+                &rec.engine,
+                &rec.quality
+            ],
+        )?;
+        conn.execute(
+            "UPDATE stats_totals SET
+               ads_blocked_breaks = ads_blocked_breaks + 1,
+               ad_pubs_blocked = ad_pubs_blocked + ?1,
+               ads_blocked_ms = ads_blocked_ms + ?2
+             WHERE id = 1",
+            params![rec.pubs_count as i64, rec.duration_ms as i64],
+        )?;
+        conn.execute(
+            "INSERT INTO stats_streamers (channel_login, channel_name, ads_blocked_breaks, ad_pubs_blocked, ads_blocked_ms, last_seen_ms)
+             VALUES (?1, ?1, 1, ?2, ?3, ?4)
+             ON CONFLICT(channel_login) DO UPDATE SET
+               ads_blocked_breaks = stats_streamers.ads_blocked_breaks + 1,
+               ad_pubs_blocked = stats_streamers.ad_pubs_blocked + excluded.ad_pubs_blocked,
+               ads_blocked_ms = stats_streamers.ads_blocked_ms + excluded.ads_blocked_ms,
+               last_seen_ms = excluded.last_seen_ms",
+            params![&login, rec.pubs_count as i64, rec.duration_ms as i64, rec.timestamp_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_chat_message_sent(&self, channel_login: &str) -> Result<()> {
+        let now_ms = Utc::now().timestamp_millis();
+        let login = channel_login.to_lowercase();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE stats_totals SET chat_messages_sent = chat_messages_sent + 1 WHERE id = 1",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO stats_streamers (channel_login, channel_name, messages_sent, last_seen_ms) VALUES (?1, ?1, 1, ?2)
+             ON CONFLICT(channel_login) DO UPDATE SET messages_sent = stats_streamers.messages_sent + 1, last_seen_ms = excluded.last_seen_ms",
+            params![login, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_log(&self, level: &str, category: &str, message: &str) -> Result<()> {
+        let now_ms = Utc::now().timestamp_millis();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO app_logs (timestamp_ms, level, category, message) VALUES (?1, ?2, ?3, ?4)",
+            params![now_ms, level, category, message],
+        )?;
+        // Keep bounded log table (last 500 entries)
+        conn.execute(
+            "DELETE FROM app_logs WHERE id NOT IN (SELECT id FROM app_logs ORDER BY id DESC LIMIT 500)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_dashboard_snapshot(&self) -> Result<StatsDashboardSnapshot> {
+        let conn = self.conn.lock();
+        let totals = conn.query_row(
+            "SELECT watch_time_ms, bandwidth_bytes, ads_blocked_breaks, ad_pubs_blocked,
+                    ads_blocked_ms, chat_messages_sent, streams_opened, proxy_tests_run,
+                    channel_points_claimed, channel_points_chests, dmca_audio_recovered_ms
+             FROM stats_totals WHERE id = 1",
+            [],
+            |r| {
+                Ok(StatsTotals {
+                    watch_time_ms: r.get::<_, i64>(0)? as u64,
+                    bandwidth_bytes: r.get::<_, i64>(1)? as u64,
+                    ads_blocked_breaks: r.get::<_, i64>(2)? as u64,
+                    ad_pubs_blocked: r.get::<_, i64>(3)? as u64,
+                    ads_blocked_ms: r.get::<_, i64>(4)? as u64,
+                    chat_messages_sent: r.get::<_, i64>(5)? as u64,
+                    streams_opened: r.get::<_, i64>(6)? as u64,
+                    proxy_tests_run: r.get::<_, i64>(7)? as u64,
+                    direct_playbacks_7d: 0,
+                    channel_points_claimed: r.get::<_, i64>(8)? as u64,
+                    channel_points_chests: r.get::<_, i64>(9)? as u64,
+                    dmca_audio_recovered_ms: r.get::<_, i64>(10)? as u64,
+                })
+            },
+        )?;
+
+        let mut streamers = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT channel_login, channel_name, watch_ms, bandwidth_bytes, messages_sent,
+                        ads_blocked_breaks, ad_pubs_blocked, ads_blocked_ms, main_proxy, last_seen_ms
+                 FROM stats_streamers ORDER BY watch_ms DESC LIMIT 100",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(StreamerStats {
+                    channel_login: r.get(0)?,
+                    channel_name: r.get(1)?,
+                    watch_ms: r.get::<_, i64>(2)? as u64,
+                    bandwidth_bytes: r.get::<_, i64>(3)? as u64,
+                    messages_sent: r.get::<_, i64>(4)? as u64,
+                    ads_blocked_breaks: r.get::<_, i64>(5)? as u64,
+                    ad_pubs_blocked: r.get::<_, i64>(6)? as u64,
+                    ads_blocked_ms: r.get::<_, i64>(7)? as u64,
+                    main_proxy: r.get(8)?,
+                    last_seen_ms: r.get(9)?,
+                })
+            })?;
+            for row in rows {
+                streamers.push(row?);
+            }
+        }
+
+        let mut daily_watch_ms = BTreeMap::new();
+        let mut daily_bandwidth_bytes = BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT day_key, watch_ms, bandwidth_bytes FROM stats_daily ORDER BY day_key DESC LIMIT 400",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            })?;
+            for row in rows {
+                let (k, w, b) = row?;
+                daily_watch_ms.insert(k.clone(), w);
+                daily_bandwidth_bytes.insert(k, b);
+            }
+        }
+
+        let mut heatmap = [[0u64; 24]; 7];
+        {
+            let mut stmt = conn.prepare("SELECT weekday, hour, watch_ms FROM stats_heatmap")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            })?;
+            for row in rows {
+                let (d, h, ms) = row?;
+                if d < 7 && h < 24 {
+                    heatmap[d][h] = ms;
+                }
+            }
+        }
+
+        let mut recent_ad_breaks = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT timestamp_ms, channel_login, duration_ms, pubs_count, midroll, engine, quality
+                 FROM stats_ad_breaks ORDER BY timestamp_ms DESC LIMIT 25",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AdBreakRecord {
+                    timestamp_ms: r.get(0)?,
+                    channel_login: r.get(1)?,
+                    duration_ms: r.get::<_, i64>(2)? as u64,
+                    pubs_count: r.get::<_, i64>(3)? as u32,
+                    midroll: r.get::<_, i64>(4)? != 0,
+                    engine: r.get(5)?,
+                    quality: r.get(6)?,
+                })
+            })?;
+            for row in rows {
+                recent_ad_breaks.push(row?);
+            }
+        }
+
+        let mut recent_logs = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT timestamp_ms, level, category, message FROM app_logs ORDER BY id DESC LIMIT 150",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(AppLogEntry {
+                    timestamp_ms: r.get(0)?,
+                    level: r.get(1)?,
+                    category: r.get(2)?,
+                    message: r.get(3)?,
+                })
+            })?;
+            for row in rows {
+                recent_logs.push(row?);
+            }
+        }
+
+        let today_key = Local::now().format("%Y-%m-%d").to_string();
+        let mut hourly_watch_ms = [0u64; 24];
+        let mut hourly_bandwidth_bytes = [0u64; 24];
+        {
+            let mut stmt = conn.prepare(
+                "SELECT hour, watch_ms, bandwidth_bytes FROM stats_hourly WHERE day_key = ?1",
+            )?;
+            let rows = stmt.query_map(params![today_key], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            })?;
+            for row in rows {
+                let (h, w, b) = row?;
+                if h < 24 {
+                    hourly_watch_ms[h] = w;
+                    hourly_bandwidth_bytes[h] = b;
+                }
+            }
+        }
+
+        let mut recent_sessions = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT start_ms, end_ms, duration_ms, channel_login FROM stats_sessions ORDER BY end_ms DESC LIMIT 12",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(WatchSession {
+                    start_ms: r.get(0)?,
+                    end_ms: r.get(1)?,
+                    duration_ms: r.get::<_, i64>(2)? as u64,
+                    channel_login: r.get(3)?,
+                })
+            })?;
+            for row in rows {
+                recent_sessions.push(row?);
+            }
+        }
+        let longest_session = conn
+            .query_row(
+                "SELECT start_ms, end_ms, duration_ms, channel_login FROM stats_sessions ORDER BY duration_ms DESC LIMIT 1",
+                [],
+                |r| {
+                    Ok(WatchSession {
+                        start_ms: r.get(0)?,
+                        end_ms: r.get(1)?,
+                        duration_ms: r.get::<_, i64>(2)? as u64,
+                        channel_login: r.get(3)?,
+                    })
+                },
+            )
+            .ok();
+
+        let current_streak_days = compute_streak_days(&daily_watch_ms);
+
+        let mut categories = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT game_name, watch_ms, last_seen_ms FROM stats_categories ORDER BY watch_ms DESC LIMIT 20",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(xtra_core::stats::CategoryStats {
+                    game_name: r.get(0)?,
+                    watch_ms: r.get::<_, i64>(1)? as u64,
+                    last_seen_ms: r.get(2)?,
+                })
+            }) {
+                for row in rows.flatten() {
+                    categories.push(row);
+                }
+            }
+        }
+
+        // Option B: zero synthetic/placeholder proxy stats
+        let proxies = Vec::new();
+
+        Ok(StatsDashboardSnapshot {
+            totals,
+            streamers,
+            categories,
+            proxies,
+            recent_ad_breaks,
+            recent_sessions,
+            daily_watch_ms,
+            daily_bandwidth_bytes,
+            hourly_watch_ms,
+            hourly_bandwidth_bytes,
+            heatmap,
+            longest_session,
+            current_streak_days,
+            recent_logs,
+        })
+    }
+
+    pub fn reset_stats(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch(
+            "
+            UPDATE stats_totals SET
+                watch_time_ms = 0, bandwidth_bytes = 0, ads_blocked_breaks = 0,
+                ad_pubs_blocked = 0, ads_blocked_ms = 0, chat_messages_sent = 0,
+                streams_opened = 0, proxy_tests_run = 0, channel_points_claimed = 0,
+                channel_points_chests = 0, dmca_audio_recovered_ms = 0
+            WHERE id = 1;
+            DELETE FROM stats_streamers;
+            DELETE FROM stats_categories;
+            DELETE FROM stats_daily;
+            DELETE FROM stats_hourly;
+            DELETE FROM stats_heatmap;
+            DELETE FROM stats_ad_breaks;
+            DELETE FROM stats_sessions;
+            DELETE FROM app_logs;
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn list_all_streamer_volumes(&self) -> Result<BTreeMap<String, f64>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT channel_login, volume_percent FROM streamer_volumes")?;
+        let mut map = BTreeMap::new();
+        for r in stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))? {
+            if let Ok((k, v)) = r {
+                map.insert(k, v);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn export_stats_json(&self) -> Result<String> {
+        let snap = self.load_dashboard_snapshot()?;
+        Ok(serde_json::to_string_pretty(&snap)?)
+    }
+
+    /// Merge-safe restore of a stats backup JSON (keeps max/cumulative values without wiping current data).
+    pub fn import_stats_json(&self, raw_json: &str) -> Result<usize> {
+        let snap: StatsDashboardSnapshot = serde_json::from_str(raw_json)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE stats_totals SET
+                watch_time_ms = MAX(watch_time_ms, ?1),
+                bandwidth_bytes = MAX(bandwidth_bytes, ?2),
+                ads_blocked_breaks = MAX(ads_blocked_breaks, ?3),
+                ad_pubs_blocked = MAX(ad_pubs_blocked, ?4),
+                ads_blocked_ms = MAX(ads_blocked_ms, ?5),
+                chat_messages_sent = MAX(chat_messages_sent, ?6),
+                streams_opened = MAX(streams_opened, ?7)
+             WHERE id = 1",
+            params![
+                snap.totals.watch_time_ms as i64,
+                snap.totals.bandwidth_bytes as i64,
+                snap.totals.ads_blocked_breaks as i64,
+                snap.totals.ad_pubs_blocked as i64,
+                snap.totals.ads_blocked_ms as i64,
+                snap.totals.chat_messages_sent as i64,
+                snap.totals.streams_opened as i64,
+            ],
+        )?;
+        let mut merged = 0usize;
+        for s in &snap.streamers {
+            conn.execute(
+                "INSERT INTO stats_streamers (channel_login, channel_name, watch_ms, bandwidth_bytes, messages_sent, ads_blocked_breaks, ad_pubs_blocked, ads_blocked_ms, main_proxy, last_seen_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(channel_login) DO UPDATE SET
+                   watch_ms = MAX(stats_streamers.watch_ms, excluded.watch_ms),
+                   bandwidth_bytes = MAX(stats_streamers.bandwidth_bytes, excluded.bandwidth_bytes),
+                   messages_sent = MAX(stats_streamers.messages_sent, excluded.messages_sent),
+                   ads_blocked_breaks = MAX(stats_streamers.ads_blocked_breaks, excluded.ads_blocked_breaks),
+                   ad_pubs_blocked = MAX(stats_streamers.ad_pubs_blocked, excluded.ad_pubs_blocked),
+                   ads_blocked_ms = MAX(stats_streamers.ads_blocked_ms, excluded.ads_blocked_ms),
+                   last_seen_ms = MAX(stats_streamers.last_seen_ms, excluded.last_seen_ms)",
+                params![
+                    s.channel_login.to_lowercase(),
+                    s.channel_name,
+                    s.watch_ms as i64,
+                    s.bandwidth_bytes as i64,
+                    s.messages_sent as i64,
+                    s.ads_blocked_breaks as i64,
+                    s.ad_pubs_blocked as i64,
+                    s.ads_blocked_ms as i64,
+                    s.main_proxy,
+                    s.last_seen_ms,
+                ],
+            )?;
+            merged += 1;
+        }
+        for (day, w) in &snap.daily_watch_ms {
+            let b = snap.daily_bandwidth_bytes.get(day).copied().unwrap_or(0);
+            conn.execute(
+                "INSERT INTO stats_daily (day_key, watch_ms, bandwidth_bytes) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(day_key) DO UPDATE SET
+                   watch_ms = MAX(stats_daily.watch_ms, excluded.watch_ms),
+                   bandwidth_bytes = MAX(stats_daily.bandwidth_bytes, excluded.bandwidth_bytes)",
+                params![day, *w as i64, b as i64],
+            )?;
+        }
+        for (d, row) in snap.heatmap.iter().enumerate() {
+            for (h, val) in row.iter().enumerate() {
+                if *val > 0 {
+                    conn.execute(
+                        "INSERT INTO stats_heatmap (weekday, hour, watch_ms) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(weekday, hour) DO UPDATE SET watch_ms = MAX(stats_heatmap.watch_ms, excluded.watch_ms)",
+                        params![d as i64, h as i64, *val as i64],
+                    )?;
+                }
+            }
+        }
+        Ok(merged)
+    }
+}
+
+fn compute_streak_days(daily: &BTreeMap<String, u64>) -> u32 {
+    let mut streak = 0u32;
+    let mut day = Local::now().date_naive();
+    loop {
+        let key = day.format("%Y-%m-%d").to_string();
+        if daily.get(&key).copied().unwrap_or(0) > 0 {
+            streak += 1;
+            if let Some(prev) = day.pred_opt() {
+                day = prev;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    streak
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_roundtrip_stats_and_follows() {
+        let st = Storage::open_in_memory().unwrap();
+        st.follow_channel_local("Kamet0", "27115917", "Kamet0", "").unwrap();
+        assert!(st.toggle_favorite_channel("kamet0").unwrap());
+        let follows = st.list_local_follows().unwrap();
+        assert_eq!(follows.len(), 1);
+        assert!(follows[0].2);
+
+        st.record_stream_opened("kamet0", "Kamet0").unwrap();
+        st.record_watch_tick("kamet0", "Kamet0", 60_000, 45_000_000, Some("Swap+")).unwrap();
+        st.record_ad_break(&AdBreakRecord {
+            timestamp_ms: Utc::now().timestamp_millis(),
+            channel_login: "kamet0".into(),
+            duration_ms: 30_000,
+            pubs_count: 2,
+            midroll: true,
+            engine: "Swap+".into(),
+            quality: "1080p60".into(),
+        })
+        .unwrap();
+        st.record_chat_message_sent("kamet0").unwrap();
+
+        let snap = st.load_dashboard_snapshot().unwrap();
+        assert_eq!(snap.totals.watch_time_ms, 60_000);
+        assert_eq!(snap.totals.bandwidth_bytes, 45_000_000);
+        assert_eq!(snap.totals.ads_blocked_breaks, 1);
+        assert_eq!(snap.totals.ad_pubs_blocked, 2);
+        assert_eq!(snap.totals.chat_messages_sent, 1);
+        assert_eq!(snap.current_streak_days, 1);
+        assert_eq!(snap.streamers[0].channel_login, "kamet0");
+    }
+}

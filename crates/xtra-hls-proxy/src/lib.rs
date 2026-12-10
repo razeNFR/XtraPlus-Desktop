@@ -1,0 +1,1795 @@
+pub mod dmca;
+pub mod live_vod;
+pub mod m3u8;
+pub mod shadow;
+
+use anyhow::{anyhow, Result};
+use axum::{
+    body::Body,
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use parking_lot::RwLock;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use url::Url;
+use xtra_core::{AdblockLiveStatus, AdblockMode, AppConfig, VodAudioState};
+use xtra_twitch::TwitchClient;
+
+use crate::dmca::VodAudioSession;
+use crate::live_vod::LiveVodCache;
+use crate::m3u8::{
+    extract_audio_only_master, filter_master_portrait_and_variants, filter_master_to_codec_family,
+    resolve_url, MasterVariant,
+};
+use crate::shadow::{
+    process_swap_plus_playlist, resolve_clean_swap_backup_master, should_use_swap_observer,
+    spawn_shadow_prewarm_and_refresh, ChannelShadowState,
+};
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct VariantMapping {
+    channel: String,
+    upstream_url: String,
+    is_vod: bool,
+    is_live_vod: bool,
+    sliding_window: bool,
+    quality_label: String,
+    variant_meta: Option<MasterVariant>,
+    last_used_ms: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+pub struct ProxyState {
+    pub twitch: Arc<RwLock<TwitchClient>>,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub status: Arc<RwLock<AdblockLiveStatus>>,
+    pub vod_audio: Arc<RwLock<VodAudioState>>,
+    variants: Arc<RwLock<HashMap<String, VariantMapping>>>,
+    shadows: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<ChannelShadowState>>>>>,
+    dmca_sessions: Arc<RwLock<HashMap<String, Arc<VodAudioSession>>>>,
+    live_vod_cache: LiveVodCache,
+    failed_proxies: Arc<RwLock<HashMap<String, std::time::Instant>>>,
+    active_channel_engine: Arc<RwLock<HashMap<String, String>>>,
+    base_url: String,
+}
+
+const PROXY_FAIL_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
+fn proxy_host_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("socks5://")
+        .trim_start_matches("socks4://")
+        .rsplit('@')
+        .next()
+        .unwrap_or(raw)
+        .split('/')
+        .next()
+        .unwrap_or(raw)
+        .to_ascii_lowercase()
+}
+
+#[derive(Clone)]
+pub struct HlsProxyServer {
+    pub port: u16,
+    pub state: ProxyState,
+}
+
+impl std::fmt::Debug for HlsProxyServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HlsProxyServer")
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
+impl HlsProxyServer {
+    pub async fn start(twitch: TwitchClient, config: AppConfig) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr: SocketAddr = listener.local_addr()?;
+        let port = addr.port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let state = ProxyState {
+            twitch: Arc::new(RwLock::new(twitch)),
+            config: Arc::new(RwLock::new(config)),
+            status: Arc::new(RwLock::new(AdblockLiveStatus::default())),
+            vod_audio: Arc::new(RwLock::new(VodAudioState::default())),
+            variants: Arc::new(RwLock::new(HashMap::new())),
+            shadows: Arc::new(RwLock::new(HashMap::new())),
+            dmca_sessions: Arc::new(RwLock::new(HashMap::new())),
+            live_vod_cache: Arc::new(RwLock::new(HashMap::new())),
+            failed_proxies: Arc::new(RwLock::new(HashMap::new())),
+            active_channel_engine: Arc::new(RwLock::new(HashMap::new())),
+            base_url,
+        };
+
+        let app = Router::new()
+            .route("/live/:channel", get(handle_live_master))
+            .route("/live-dvr/:channel", get(handle_live_dvr_master))
+            .route("/swap-backup/:channel", get(handle_swap_backup_master))
+            .route("/vod/:video_id", get(handle_vod_master))
+            .route("/variant/:token", get(handle_variant_playlist))
+            .route("/hls/live-raw", get(handle_live_raw_playlist))
+            .route("/hls/raw", get(handle_raw_playlist))
+            .route("/hls/seg", get(handle_segment_proxy))
+            .with_state(state.clone());
+
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!("Local HLS proxy server error: {e}");
+            }
+        });
+
+        tracing::info!("Local HLS proxy listening on http://127.0.0.1:{port}");
+        Ok(Self { port, state })
+    }
+
+    pub fn live_url(&self, channel_login: &str, sliding_window: bool) -> String {
+        let clean = channel_login.trim().to_lowercase();
+        if sliding_window {
+            format!("http://127.0.0.1:{}/live/{clean}.m3u8?sliding=1", self.port)
+        } else {
+            format!("http://127.0.0.1:{}/live/{clean}.m3u8", self.port)
+        }
+    }
+
+    pub fn preview_live_url(&self, channel_login: &str) -> String {
+        let clean = channel_login.trim().to_lowercase();
+        format!("http://127.0.0.1:{}/live/{clean}.m3u8?preview=1", self.port)
+    }
+
+    pub fn swap_backup_url(&self, channel_login: &str) -> String {
+        let clean = channel_login.trim().to_lowercase();
+        format!("http://127.0.0.1:{}/swap-backup/{clean}.m3u8", self.port)
+    }
+
+    pub fn live_dvr_url(&self, channel_login: &str) -> String {
+        let clean = channel_login.trim().to_lowercase();
+        format!("http://127.0.0.1:{}/live-dvr/{clean}.m3u8", self.port)
+    }
+
+    /// Immediately halt Swap+ background shadow refresh for a channel that is no longer played
+    /// (PiP closed, Multi-Stream tile removed, or main player stopped).
+    pub async fn stop_channel(&self, channel_login: &str) {
+        let clean = channel_login.trim().to_lowercase();
+        if clean.is_empty() {
+            return;
+        }
+        let maybe_arc = { self.state.shadows.read().get(&clean).cloned() };
+        if let Some(arc) = maybe_arc {
+            let mut st = arc.lock().await;
+            let had_shadow = st.bg_loop_running;
+            st.bg_stop_requested = true;
+            st.bg_generation = st.bg_generation.wrapping_add(1);
+            st.bg_loop_running = false;
+            st.invalidate_shadow();
+            xtra_core::diag::info(
+                "ADBLOCK",
+                if had_shadow {
+                    format!("[{clean}] Proxy canal arrêté (ombre Swap+ stoppée)")
+                } else {
+                    format!("[{clean}] Proxy canal libéré")
+                },
+            );
+        }
+        // Gently prune idle shadow states untouched for > 15 min so backend RAM stays flat over long sessions
+        let mut map = self.state.shadows.write();
+        if map.len() > 24 {
+            map.retain(|k, arc| {
+                if k == &clean {
+                    return true;
+                }
+                match arc.try_lock() {
+                    Ok(st) => st.bg_loop_running || st.last_primary_access_at.elapsed().as_secs() < 900,
+                    Err(_) => true,
+                }
+            });
+        }
+    }
+
+    /// SHA-1 CloudFront Live DVR fallback (exact XtraPlus/Twitch-Guard engine):
+    /// finds the live archive VOD even when Twitch GraphQL hides it (Sub-Only or unindexed!).
+    /// Returns `(direct_dvr_master_url, duration_secs, created_at_iso, low_res_preview_raw_url)`.
+    pub async fn resolve_live_dvr_fallback(
+        &self,
+        channel_login: &str,
+    ) -> Option<(String, u64, Option<String>, Option<String>)> {
+        let twitch = self.state.twitch.read().clone();
+        let resolved =
+            live_vod::resolve_live_vod(&twitch, channel_login, &self.state.live_vod_cache).await?;
+        let dvr_url = self.live_dvr_url(channel_login);
+        let dur_secs = (resolved.vod_duration_ms / 1000).max(60);
+        let created = if resolved.created_at_iso.is_empty() {
+            None
+        } else {
+            Some(resolved.created_at_iso)
+        };
+        let preview = resolved
+            .lowest_preview_url
+            .as_deref()
+            .map(|u| self.raw_playlist_url(u));
+        Some((dvr_url, dur_secs, created, preview))
+    }
+
+    pub fn raw_playlist_url(&self, upstream_url: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/hls/raw?u={}",
+            self.port,
+            url::form_urlencoded::byte_serialize(upstream_url.as_bytes()).collect::<String>()
+        )
+    }
+
+    pub fn vod_url(&self, video_id: &str, seek_preview_url: Option<&str>) -> String {
+        match seek_preview_url {
+            Some(sp) if !sp.is_empty() => format!(
+                "http://127.0.0.1:{}/vod/{video_id}.m3u8?seek={}",
+                self.port,
+                url::form_urlencoded::byte_serialize(sp.as_bytes()).collect::<String>()
+            ),
+            _ => format!("http://127.0.0.1:{}/vod/{video_id}.m3u8", self.port),
+        }
+    }
+
+    /// Exact XtraPlus `TvProxyStatus.check` parity: calls `https://<host>/ping` with 3.5s timeout.
+    /// Treats any JSON containing `"online"` (including `as.luminous.dev`'s `{"online": false}`) as online!
+    pub async fn ping_hls_proxy(&self, url_template: &str) -> Result<(u64, bool), String> {
+        let host = proxy_host_key(url_template);
+        if host.is_empty() {
+            return Err("URL vide".into());
+        }
+        let scheme = if url_template.trim().starts_with("http://") {
+            "http"
+        } else {
+            "https"
+        };
+        let ping_url = format!("{scheme}://{host}/ping");
+        let t0 = std::time::Instant::now();
+        let http = self.state.twitch.read().http().clone();
+        let resp = http
+            .get(&ping_url)
+            .timeout(Duration::from_millis(3500))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "Timeout".to_string()
+                } else {
+                    "Hors ligne".to_string()
+                }
+            })?;
+        let status = resp.status();
+        let ms = t0.elapsed().as_millis() as u64;
+        let body = resp.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if !v["online"].is_null() {
+                self.state.failed_proxies.write().remove(&host);
+                return Ok((ms, true));
+            }
+        }
+        if status.is_success() || status.as_u16() == 404 {
+            // Reachable proxy server even if custom proxy does not implement `/ping`
+            self.state.failed_proxies.write().remove(&host);
+            Ok((ms, status.is_success()))
+        } else {
+            Err(format!("HTTP {}", status.as_u16()))
+        }
+    }
+
+    pub async fn test_net_proxy(&self, proxy_url: &str) -> Result<u64, String> {
+        let trimmed = proxy_url.trim();
+        if trimmed.is_empty() {
+            return Err("URL proxy vide".into());
+        }
+        let twitch = self.state.twitch.read().clone();
+        let proxied = twitch
+            .with_network_proxy(trimmed, 4000)
+            .map_err(|e| e.to_string())?;
+        let t0 = std::time::Instant::now();
+        let resp = proxied
+            .http()
+            .head("https://usher.ttvnw.net/")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "Timeout".to_string()
+                } else {
+                    format!("Hors ligne ({e})")
+                }
+            })?;
+        let ms = t0.elapsed().as_millis() as u64;
+        let code = resp.status().as_u16();
+        // Usher returns 404/403/200 on `/` — any HTTP reply from Twitch confirms the proxy tunnel works!
+        if code < 500 || code == 503 {
+            self.state.failed_proxies.write().remove(&proxy_host_key(trimmed));
+            Ok(ms)
+        } else {
+            Err(format!("HTTP {code}"))
+        }
+    }
+
+    pub fn failed_proxy_hosts(&self) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let mut map = self.state.failed_proxies.write();
+        map.retain(|_, t| now.duration_since(*t) < PROXY_FAIL_COOLDOWN);
+        map.keys().cloned().collect()
+    }
+
+    pub async fn test_hls_proxy(&self, url_template: &str, channel: &str) -> Result<(u64, usize), String> {
+        let ch = if channel.trim().is_empty() {
+            "sardoche"
+        } else {
+            channel.trim()
+        };
+        let cfg = self.state.config.read().clone();
+        let url = expand_hls_proxy_template(
+            url_template,
+            &ch.to_lowercase(),
+            &cfg.player.supported_codecs,
+            cfg.player.low_latency_mode,
+        );
+        let t0 = std::time::Instant::now();
+        let http = self.state.twitch.read().http().clone();
+        let resp = http
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_millis() as u64;
+        if status.is_success() && body.contains("#EXTM3U") {
+            let variants = body.lines().filter(|l| l.starts_with("#EXT-X-STREAM-INF:")).count();
+            Ok((ms, variants))
+        } else {
+            Err(format!("HTTP {} ({}ms)", status.as_u16(), ms))
+        }
+    }
+
+    pub fn update_config(&self, cfg: AppConfig) {
+        *self.state.config.write() = cfg;
+    }
+
+    pub fn update_twitch(&self, client: TwitchClient) {
+        *self.state.twitch.write() = client;
+    }
+
+    pub fn live_status(&self) -> AdblockLiveStatus {
+        self.state.status.read().clone()
+    }
+
+    pub fn vod_audio_state(&self) -> VodAudioState {
+        self.state.vod_audio.read().clone()
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LiveQuery {
+    sliding: Option<u8>,
+    preview: Option<u8>,
+    audio_only: Option<u8>,
+}
+
+#[derive(Deserialize, Default)]
+struct VodQuery {
+    seek: Option<String>,
+    audio_only: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct RawUrlQuery {
+    u: String,
+}
+
+async fn handle_live_master(
+    State(state): State<ProxyState>,
+    Path(raw_channel): Path<String>,
+    Query(query): Query<LiveQuery>,
+) -> Response {
+    let channel = raw_channel
+        .trim_end_matches(".m3u8")
+        .trim()
+        .to_lowercase();
+    let sliding = query.sliding.unwrap_or(0) != 0;
+    let is_preview = query.preview.unwrap_or(0) != 0;
+    let is_audio_only = query.audio_only.unwrap_or(0) != 0;
+    let cfg = state.config.read().clone();
+    let twitch = state.twitch.read().clone();
+
+    // Hover preview path: ad-free 480p (verified Clean via m3u8 ad classifier, just like XtraPlus!)
+    // Tries android/popout (480p Clean) -> web/popout (480p Clean) -> android/autoplay (360p Clean fallback).
+    // Routes media playlists through `/hls/live-raw` (prevents HTTP 403 on `Origin: http://tauri.localhost`).
+    if is_preview {
+        let t0 = std::time::Instant::now();
+        let preview_candidates: &[(&str, &str, bool, u32)] = &[
+            ("android", "popout", true, 480),
+            ("web", "popout", false, 480),
+            ("android", "autoplay", true, 360),
+        ];
+
+        let mut saw_404 = false;
+        for &(plat, ptype, use_android, max_h) in preview_candidates {
+            let (m_url, raw_m) = match fetch_usher_master(
+                &twitch, &channel, plat, ptype, use_android, false, "avc1", true,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if e.to_string().contains("HTTP 404") {
+                        saw_404 = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let (filtered, pvars) = filter_master_portrait_and_variants(&m_url, &raw_m);
+            let picked = pvars
+                .iter()
+                .filter(|v| v.height >= 240 && v.height <= max_h)
+                .max_by_key(|v| (v.height, v.bandwidth))
+                .or_else(|| pvars.iter().filter(|v| v.height >= 240).min_by_key(|v| v.height));
+            let Some(chosen) = picked else {
+                continue;
+            };
+
+            // Verify zero ads in the chosen media playlist (exact XtraPlus adblock check!)
+            let is_clean = match twitch
+                .stream_http()
+                .get(&chosen.url)
+                .timeout(std::time::Duration::from_secs(3))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(body) = r.text().await {
+                        let parsed = m3u8::parse_media_playlist(&chosen.url, &body);
+                        parsed.verdict == m3u8::PlaylistVerdict::Clean && !parsed.has_prefetch_ad()
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+
+            if is_clean || ptype == "autoplay" {
+                let single_master = build_single_variant_preview_master(
+                    &state.base_url,
+                    &m_url,
+                    &filtered,
+                    chosen,
+                );
+                xtra_core::diag::info(
+                    "PREVIEW",
+                    format!(
+                        "[{channel}] Aperçu {}p {} via {plat}/{ptype} ({}ms)",
+                        chosen.height,
+                        if is_clean { "sans pub (Clean)" } else { "fallback" },
+                        t0.elapsed().as_millis()
+                    ),
+                );
+                return m3u8_response(single_master);
+            } else {
+                xtra_core::diag::info(
+                    "PREVIEW",
+                    format!("[{channel}] Aperçu {plat}/{ptype} ({}p) rejeté: pub détectée", chosen.height),
+                );
+            }
+        }
+
+        if saw_404 {
+            return cors_error(StatusCode::NOT_FOUND, "Channel offline".into());
+        }
+        xtra_core::diag::error("PREVIEW", format!("[{channel}] Aperçu live indisponible ({}ms)", t0.elapsed().as_millis()));
+        return cors_error(StatusCode::BAD_GATEWAY, "Preview unavailable".into());
+    }
+
+    // Reset visible adblock status header for new stream open
+    {
+        let mut st = state.status.write();
+        st.active = cfg.adblock_mode != AdblockMode::Off;
+        st.engine_name = cfg.adblock_mode.short_label().to_string();
+        st.in_ad_break = false;
+        st.swap_needs_backup = false;
+        st.live_vod_active = false;
+        st.ad_roll_type.clear();
+        st.shadow_source_label.clear();
+        st.current_ad_index = 0;
+        st.total_ads_in_break = 0;
+        st.ad_total_secs = 0;
+        st.ad_remaining_secs = 0;
+        st.ad_progress_pct = 0;
+        st.max_source_label.clear();
+        st.max_source_codec.clear();
+        st.ad_start_wall_ms = 0;
+        st.ad_end_wall_ms = 0;
+    }
+
+    // Mode 1: Adblock (VOD) — Exact XtraPlus TvExperimentalAdblock SHA-1 CloudFront live index-dvr.m3u8!
+    if cfg.adblock_mode == AdblockMode::Vod {
+        if let Some(resolved) =
+            live_vod::resolve_live_vod(&twitch, &channel, &state.live_vod_cache).await
+        {
+            let (filtered, variants) =
+                filter_master_portrait_and_variants(&resolved.base_url, &resolved.master_m3u8);
+            xtra_core::diag::info(
+                "ADBLOCK",
+                format!(
+                    "[{channel}] Mode VOD actif (CloudFront SHA-1) · {} pistes · sliding={sliding}",
+                    variants.len()
+                ),
+            );
+            let rewritten = rewrite_master_to_proxy(
+                &state,
+                &format!("livevod_{channel}"),
+                &resolved.base_url,
+                &filtered,
+                &variants,
+                true,
+                true,
+                sliding,
+            );
+            {
+                let mut st = state.status.write();
+                st.active = true;
+                st.engine_name = "VOD".to_string();
+                st.live_vod_active = true;
+                st.in_ad_break = false;
+                st.swap_needs_backup = false;
+                st.shadow_source_label = "VOD".to_string();
+            }
+            return m3u8_response(rewritten);
+        }
+        xtra_core::diag::warn(
+            "ADBLOCK",
+            format!("[{channel}] Mode VOD indisponible (pas d'archive live) -> repli Swap normal"),
+        );
+        tracing::info!(
+            "Adblock (VOD) unavailable for {channel}, falling back cleanly to Swap normal"
+        );
+        state.status.write().engine_name = "Swap".to_string();
+    }
+
+    // AdblockMode::Proxy — try configured built-in & custom HLS playlist proxies in priority order
+    // with 10-minute offline cooldown (exact XtraPlus TvProxyStatus parity) + automatic Swap+ relay!
+    let mut proxy_override: Option<(String, String, String)> = None;
+    if cfg.adblock_mode == AdblockMode::Proxy {
+        let enabled_proxies: Vec<(String, String)> = cfg
+            .proxies
+            .hls_proxies
+            .iter()
+            .filter(|p| p.enabled && !p.url_template.trim().is_empty())
+            .map(|p| {
+                let lbl = if p.name.trim().is_empty() {
+                    proxy_host_key(&p.url_template)
+                } else {
+                    p.name.trim().to_string()
+                };
+                (lbl, p.url_template.trim().to_string())
+            })
+            .collect();
+
+        // Filter out proxies that failed within the last 10 minutes; if ALL are in cooldown, clear once to self-heal!
+        let now = std::time::Instant::now();
+        let active_candidates: Vec<(String, String)> = {
+            let mut failed = state.failed_proxies.write();
+            failed.retain(|_, t| now.duration_since(*t) < PROXY_FAIL_COOLDOWN);
+            let fresh: Vec<_> = enabled_proxies
+                .iter()
+                .filter(|(_, tpl)| !failed.contains_key(&proxy_host_key(tpl)))
+                .cloned()
+                .collect();
+            if fresh.is_empty() && !enabled_proxies.is_empty() {
+                for (_, tpl) in &enabled_proxies {
+                    failed.remove(&proxy_host_key(tpl));
+                }
+                enabled_proxies.clone()
+            } else {
+                fresh
+            }
+        };
+
+        let proxy_to = Duration::from_millis(cfg.proxies.net_proxy_timeout_ms.clamp(1500, 5_000) as u64);
+        for (lbl, tpl) in &active_candidates {
+            let host_key = proxy_host_key(tpl);
+            let proxy_url = expand_hls_proxy_template(
+                tpl,
+                &channel,
+                &cfg.player.supported_codecs,
+                cfg.player.low_latency_mode,
+            );
+            let t0 = std::time::Instant::now();
+            match twitch.http().get(&proxy_url).timeout(proxy_to).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(body) = resp.text().await {
+                        if body.contains("#EXTM3U") {
+                            let ms = t0.elapsed().as_millis();
+                            state.failed_proxies.write().remove(&host_key);
+                            xtra_core::diag::info(
+                                "ADBLOCK",
+                                format!("[{channel}] Proxy HLS OK · {lbl} ({ms}ms)"),
+                            );
+                            proxy_override = Some((proxy_url, body, lbl.clone()));
+                            break;
+                        }
+                    }
+                    state.failed_proxies.write().insert(host_key, std::time::Instant::now());
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    // 404 may simply mean offline channel, don't blacklist proxy on 404; blacklist on 403/5xx!
+                    if code != 404 {
+                        state.failed_proxies.write().insert(host_key, std::time::Instant::now());
+                    }
+                    xtra_core::diag::warn(
+                        "ADBLOCK",
+                        format!("[{channel}] Proxy HLS échec HTTP {code} · {lbl} (cooldown 10 min)"),
+                    );
+                }
+                Err(e) => {
+                    state.failed_proxies.write().insert(host_key, std::time::Instant::now());
+                    xtra_core::diag::warn(
+                        "ADBLOCK",
+                        format!("[{channel}] Proxy HLS hors ligne/timeout · {lbl} ({e}) — cooldown 10 min"),
+                    );
+                }
+            }
+        }
+    }
+
+    // Optional HTTP/HTTPS/SOCKS5 network proxy list (exact XtraPlus StreamProxy parity: routes token + Usher master only!)
+    let mut active_net_proxy_label: Option<String> = None;
+    let effective_twitch = if proxy_override.is_none() && cfg.proxies.net_proxy_enabled {
+        let mut net_urls: Vec<(String, String)> = cfg
+            .proxies
+            .net_proxies
+            .iter()
+            .filter(|p| p.enabled && !p.host.trim().is_empty())
+            .map(|p| {
+                let lbl = if p.name.trim().is_empty() {
+                    format!("{}:{}", p.host, p.port)
+                } else {
+                    p.name.clone()
+                };
+                (lbl, p.to_proxy_url())
+            })
+            .filter(|(_, u)| !u.is_empty())
+            .collect();
+        if net_urls.is_empty() && !cfg.proxies.net_proxy_url.trim().is_empty() {
+            net_urls.push((cfg.proxies.net_proxy_url.trim().to_string(), cfg.proxies.net_proxy_url.trim().to_string()));
+        }
+        let now = std::time::Instant::now();
+        let chosen_net = {
+            let mut failed = state.failed_proxies.write();
+            failed.retain(|_, t| now.duration_since(*t) < PROXY_FAIL_COOLDOWN);
+            net_urls
+                .iter()
+                .find(|(_, u)| !failed.contains_key(&proxy_host_key(u)))
+                .or_else(|| net_urls.first())
+                .cloned()
+        };
+        if let Some((lbl, net_url)) = chosen_net {
+            match twitch.with_network_proxy(&net_url, cfg.proxies.net_proxy_timeout_ms) {
+                Ok(proxied_tw) => {
+                    xtra_core::diag::info(
+                        "ADBLOCK",
+                        format!("[{channel}] Proxy réseau configuré · {lbl} (token/master)"),
+                    );
+                    active_net_proxy_label = Some(lbl);
+                    proxied_tw
+                }
+                Err(e) => {
+                    xtra_core::diag::warn("ADBLOCK", format!("[{channel}] Proxy réseau invalide ({e}), fallback direct"));
+                    twitch.clone()
+                }
+            }
+        } else {
+            twitch.clone()
+        }
+    } else {
+        twitch.clone()
+    };
+
+    // Fetch live master playlist via Usher v2 (unless an HLS proxy already answered cleanly)
+    let (codecs, primary_player_type) = match cfg.adblock_mode {
+        AdblockMode::SwapPlus => ("avc1", "embed"),
+        AdblockMode::Swap | AdblockMode::Vod => (cfg.player.supported_codecs.as_str(), "popout"),
+        AdblockMode::Off | AdblockMode::Proxy => (cfg.player.supported_codecs.as_str(), "site"),
+    };
+
+    let mut resolved_engine_label = match cfg.adblock_mode {
+        AdblockMode::SwapPlus => "Swap+".to_string(),
+        AdblockMode::Swap => "Swap".to_string(),
+        AdblockMode::Vod => "Swap (fallback VOD)".to_string(),
+        AdblockMode::Proxy => "Proxy (fallback Swap)".to_string(),
+        AdblockMode::Off => "Désactivé".to_string(),
+    };
+
+    let (master_url, raw_master) = if let Some((purl, pbody, plbl)) = proxy_override {
+        resolved_engine_label = format!("Proxy HLS · {plbl}");
+        (purl, pbody)
+    } else {
+        let fast_bread = cfg.player.low_latency_mode;
+        let t_usher = std::time::Instant::now();
+        let master_res = fetch_usher_master(
+            &effective_twitch,
+            &channel,
+            "web",
+            primary_player_type,
+            false,
+            cfg.player.include_token_for_streams,
+            codecs,
+            fast_bread,
+        )
+        .await;
+
+        match master_res {
+            Ok(pair) => {
+                if let Some(ref nlbl) = active_net_proxy_label {
+                    let ms = t_usher.elapsed().as_millis();
+                    xtra_core::diag::info(
+                        "ADBLOCK",
+                        format!("[{channel}] Proxy réseau OK · {nlbl} ({ms}ms)"),
+                    );
+                    resolved_engine_label = match cfg.adblock_mode {
+                        AdblockMode::Off => format!("Direct + Proxy réseau · {nlbl}"),
+                        AdblockMode::Proxy => format!("Proxy réseau · {nlbl}"),
+                        _ => format!("{} + Proxy réseau · {nlbl}", resolved_engine_label),
+                    };
+                }
+                pair
+            }
+            Err(e1) => {
+                if e1.to_string().contains("HTTP 404") {
+                    xtra_core::diag::info("HLS", format!("[{channel}] Chaîne hors ligne (Usher 404)"));
+                    return cors_error(StatusCode::NOT_FOUND, "Channel offline".into());
+                }
+                if let Some(ref nlbl) = active_net_proxy_label {
+                    xtra_core::diag::warn(
+                        "ADBLOCK",
+                        format!("[{channel}] Proxy réseau échec · {nlbl} ({e1}) -> fallback direct"),
+                    );
+                }
+                // Fallback to direct web/site
+                match fetch_usher_master(
+                    &twitch,
+                    &channel,
+                    "web",
+                    "site",
+                    false,
+                    cfg.player.include_token_for_streams,
+                    codecs,
+                    fast_bread,
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        if e.to_string().contains("HTTP 404") {
+                            xtra_core::diag::info("HLS", format!("[{channel}] Chaîne hors ligne (Usher 404)"));
+                            return cors_error(StatusCode::NOT_FOUND, "Channel offline".into());
+                        }
+                        tracing::error!("Failed to load live master for {channel}: {e}");
+                        return cors_error(StatusCode::BAD_GATEWAY, format!("Stream error: {e}"));
+                    }
+                }
+            }
+        }
+    };
+
+    state
+        .active_channel_engine
+        .write()
+        .insert(channel.clone(), resolved_engine_label.clone());
+    {
+        let mut s = state.status.write();
+        s.engine_name = resolved_engine_label.clone();
+        s.active = cfg.adblock_mode != AdblockMode::Off || active_net_proxy_label.is_some();
+        if cfg.adblock_mode != AdblockMode::SwapPlus {
+            s.shadow_source_label.clear();
+        }
+    }
+
+    let (mut filtered_master, mut variants) = if is_audio_only {
+        match extract_audio_only_master(&master_url, &raw_master) {
+            Some(pair) => {
+                xtra_core::diag::info(
+                    "HLS",
+                    format!("[{channel}] Live master AUDIO ONLY OK · 0% décodage vidéo GPU"),
+                );
+                pair
+            }
+            None => {
+                xtra_core::diag::warn(
+                    "HLS",
+                    format!("[{channel}] Piste audio_only absente du manifeste -> repli standard"),
+                );
+                filter_master_portrait_and_variants(&master_url, &raw_master)
+            }
+        }
+    } else {
+        filter_master_portrait_and_variants(&master_url, &raw_master)
+    };
+
+    // Swap+ safety net: if primary master returned mixed codecs alongside avc1, keep only avc1 so
+    // shadow splicing is 100% same-codec/same-container (zero decoder switch, 1080p60 smooth!)
+    if !is_audio_only
+        && cfg.adblock_mode == AdblockMode::SwapPlus
+        && variants.iter().any(|v| v.video_codec_family() == "avc1")
+        && variants
+            .iter()
+            .any(|v| !v.video_codec_family().is_empty() && v.video_codec_family() != "avc1")
+    {
+        filtered_master = filter_master_to_codec_family(&filtered_master, "avc1");
+        variants.retain(|v| v.video_codec_family().is_empty() || v.video_codec_family() == "avc1");
+    }
+
+    let top_variant = variants
+        .iter()
+        .max_by_key(|v| (v.height as u64, v.bandwidth));
+    let top_desc = top_variant
+        .map(|v| format!("{} ({})", v.label(), v.video_codec_family()))
+        .unwrap_or_else(|| "none".to_string());
+    if let Some(tv) = top_variant {
+        let mut st = state.status.write();
+        st.max_source_label = tv.label();
+        st.max_source_codec = tv.video_codec_family().to_string();
+    }
+    xtra_core::diag::info(
+        "ADBLOCK",
+        format!(
+            "[{channel}] Live master OK · mode={:?} · player=web/{primary_player_type} · codecs={codecs} · pistes={} · max={top_desc}",
+            cfg.adblock_mode,
+            variants.len()
+        ),
+    );
+
+    // If Adblock is Off, proxy only the media playlist URLs through `/hls/live-raw` (prevents 403 on Origin: tauri.localhost!)
+    if cfg.adblock_mode == AdblockMode::Off {
+        let proxied = rewrite_master_to_live_raw(&state.base_url, &master_url, &filtered_master);
+        return m3u8_response(proxied);
+    }
+
+    // Reset per-channel shadow state cleanly on fresh stream open AND immediately pre-warm shadow for Swap+!
+    {
+        let shadow_arc = {
+            let mut map = state.shadows.write();
+            map.entry(channel.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(ChannelShadowState::new(&channel))))
+                .clone()
+        };
+        let top_var = variants.iter().max_by_key(|v| v.bandwidth).cloned();
+        let mut st = shadow_arc.lock().await;
+        st.window.reset();
+        st.bg_stop_requested = false;
+        st.last_primary_access_at = std::time::Instant::now();
+        st.in_ad_break = false;
+        st.swap_needs_backup = false;
+        st.swap_backup_locked = false;
+        st.warm_backoff_until = None;
+        st.continuity_floor = shadow::ContinuityFloor::default();
+        st.ad_times_cache.clear();
+        if let Some(tv) = top_var {
+            if tv.height > 0 {
+                st.target_height = tv.height;
+            }
+            st.primary_variant_meta = Some(tv);
+        }
+        drop(st);
+        if !is_audio_only && cfg.adblock_mode == AdblockMode::SwapPlus {
+            spawn_shadow_prewarm_and_refresh(shadow_arc, twitch.clone());
+        }
+    }
+
+    // Rewrite each variant URI to point to `/variant/:token.m3u8` so our proxy intercepts
+    // every media playlist refresh (Zero segment proxying on live!).
+    let rewritten = rewrite_master_to_proxy(
+        &state,
+        &channel,
+        &master_url,
+        &filtered_master,
+        &variants,
+        false,
+        false,
+        sliding,
+    );
+
+    m3u8_response(rewritten)
+}
+
+async fn handle_live_dvr_master(
+    State(state): State<ProxyState>,
+    Path(raw_channel): Path<String>,
+    Query(query): Query<LiveQuery>,
+) -> Response {
+    let channel = raw_channel
+        .trim_end_matches(".m3u8")
+        .trim()
+        .to_lowercase();
+    let is_audio_only = query.audio_only.unwrap_or(0) != 0;
+    let twitch = state.twitch.read().clone();
+    let Some(resolved) =
+        live_vod::resolve_live_vod(&twitch, &channel, &state.live_vod_cache).await
+    else {
+        xtra_core::diag::warn("DVR", format!("[{channel}] Live DVR SHA-1 introuvable sur CloudFront"));
+        return cors_error(
+            StatusCode::NOT_FOUND,
+            "No CloudFront live DVR archive available for channel".into(),
+        );
+    };
+    let (filtered, variants) = if is_audio_only {
+        extract_audio_only_master(&resolved.base_url, &resolved.master_m3u8)
+            .unwrap_or_else(|| filter_master_portrait_and_variants(&resolved.base_url, &resolved.master_m3u8))
+    } else {
+        filter_master_portrait_and_variants(&resolved.base_url, &resolved.master_m3u8)
+    };
+    xtra_core::diag::info(
+        "DVR",
+        format!("[{channel}] Live DVR SHA-1 prêt · {} pistes", variants.len()),
+    );
+    // is_vod=true, is_live_vod=false -> preserves `#EXT-X-PLAYLIST-TYPE:EVENT` for full [0..duration] DVR rewind!
+    let rewritten = rewrite_master_to_proxy(
+        &state,
+        &format!("dvr_{channel}"),
+        &resolved.base_url,
+        &filtered,
+        &variants,
+        true,
+        false,
+        false,
+    );
+    m3u8_response(rewritten)
+}
+
+async fn handle_swap_backup_master(
+    State(state): State<ProxyState>,
+    Path(raw_channel): Path<String>,
+) -> Response {
+    let channel = raw_channel
+        .trim_end_matches(".m3u8")
+        .trim()
+        .to_lowercase();
+    let twitch = state.twitch.read().clone();
+    let t0 = std::time::Instant::now();
+    match resolve_clean_swap_backup_master(&twitch, &channel).await {
+        Some((master_url, filtered_master, source_label)) => {
+            xtra_core::diag::info(
+                "SWAP",
+                format!(
+                    "[{channel}] Backup prêt: {source_label} ({}ms) -> /hls/live-raw",
+                    t0.elapsed().as_millis()
+                ),
+            );
+            state.status.write().shadow_source_label = source_label;
+            let video_only = strip_audio_only_variants(&filtered_master);
+            // CRITICAL: route media playlist through `/hls/live-raw` so WebView2 never hits Twitch's 403 on `Origin: tauri.localhost`!
+            let proxied = rewrite_master_to_live_raw(&state.base_url, &master_url, &video_only);
+            m3u8_response(proxied)
+        }
+        None => {
+            xtra_core::diag::error(
+                "SWAP",
+                format!(
+                    "[{channel}] Aucun flux de secours propre trouvé ({}ms)",
+                    t0.elapsed().as_millis()
+                ),
+            );
+            cors_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No clean Swap backup stream available".into(),
+            )
+        }
+    }
+}
+
+async fn handle_vod_master(
+    State(state): State<ProxyState>,
+    Path(raw_id): Path<String>,
+    Query(query): Query<VodQuery>,
+) -> Response {
+    let video_id = raw_id.trim_end_matches(".m3u8").trim().to_string();
+    let cfg = state.config.read().clone();
+    let twitch = state.twitch.read().clone();
+
+    // 1. Try official Usher VOD master first
+    let official_attempt = async {
+        let tok = twitch
+            .fetch_video_playback_token(&video_id, cfg.player.include_token_for_streams)
+            .await?;
+        let url = TwitchClient::build_usher_vod_url(&video_id, &tok, &cfg.player.supported_codecs)?;
+        let resp = twitch.http().get(&url).send().await?;
+        if resp.status().is_success() {
+            Ok::<(String, String), anyhow::Error>((url, resp.text().await?))
+        } else {
+            Err(anyhow!("Usher VOD returned HTTP {}", resp.status()))
+        }
+    }
+    .await;
+
+    let (master_url, raw_master) = match official_attempt {
+        Ok(pair) => {
+            xtra_core::diag::info("VOD", format!("[vod:{video_id}] Usher VOD master OK"));
+            pair
+        }
+        Err(e) if cfg.player.sub_only_vod_bypass => {
+            xtra_core::diag::warn(
+                "VOD",
+                format!("[vod:{video_id}] Usher restreint ({e}) -> bypass CloudFront Sub-Only"),
+            );
+            tracing::info!("VOD {video_id} restricted ({e}), activating Sub-Only VOD CloudFront bypass");
+            let resolved_seek = match query.seek.clone().filter(|s| !s.is_empty()) {
+                Some(s) => Some(s),
+                None => twitch.fetch_video_seek_preview(&video_id).await.ok().flatten(),
+            };
+            match build_sub_only_vod_master(&twitch, resolved_seek.as_deref()).await {
+                Ok(pair) => {
+                    xtra_core::diag::info("VOD", format!("[vod:{video_id}] Bypass CloudFront OK"));
+                    pair
+                }
+                Err(be) => {
+                    xtra_core::diag::error("VOD", format!("[vod:{video_id}] Bypass CloudFront échec: {be}"));
+                    return cors_error(StatusCode::FORBIDDEN, format!("Sub-only bypass failed: {be}"));
+                }
+            }
+        }
+        Err(e) => {
+            xtra_core::diag::error("VOD", format!("[vod:{video_id}] Erreur master: {e}"));
+            return cors_error(StatusCode::BAD_GATEWAY, format!("VOD error: {e}"));
+        }
+    };
+
+    let is_audio_only = query.audio_only.unwrap_or(0) != 0;
+    let (filtered, variants) = if is_audio_only {
+        extract_audio_only_master(&master_url, &raw_master)
+            .unwrap_or_else(|| filter_master_portrait_and_variants(&master_url, &raw_master))
+    } else {
+        filter_master_portrait_and_variants(&master_url, &raw_master)
+    };
+    let rewritten = rewrite_master_to_proxy(
+        &state,
+        &format!("vod_{video_id}"),
+        &master_url,
+        &filtered,
+        &variants,
+        true,
+        false,
+        false,
+    );
+    m3u8_response(rewritten)
+}
+
+async fn handle_variant_playlist(
+    State(state): State<ProxyState>,
+    Path(raw_token): Path<String>,
+) -> Response {
+    let token = raw_token.trim_end_matches(".m3u8");
+    let mapping = match state.variants.read().get(token).cloned() {
+        Some(m) => {
+            m.last_used_ms.store(now_unix_ms(), Ordering::Relaxed);
+            m
+        }
+        None => return cors_error(StatusCode::NOT_FOUND, "Unknown variant token".into()),
+    };
+
+    let cfg = state.config.read().clone();
+    let twitch = state.twitch.read().clone();
+
+    let resp = match twitch.stream_http().get(&mapping.upstream_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            xtra_core::diag::error(
+                "NET",
+                format!(
+                    "[{}] Variant {} HTTP {}",
+                    mapping.channel,
+                    mapping.quality_label,
+                    r.status()
+                ),
+            );
+            return cors_error(StatusCode::BAD_GATEWAY, format!("Upstream HTTP {}", r.status()));
+        }
+        Err(e) => {
+            xtra_core::diag::error(
+                "NET",
+                format!("[{}] Variant {} erreur réseau: {e}", mapping.channel, mapping.quality_label),
+            );
+            return cors_error(StatusCode::BAD_GATEWAY, format!("Upstream error: {e}"));
+        }
+    };
+
+    let raw_text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("Read error: {e}")).into_response(),
+    };
+
+    // Case A: VOD, Live DVR rewind, or Adblock (VOD) live archive
+    if mapping.is_vod {
+        // Exact XtraPlus TvExperimentalAdblock rule:
+        // - Adblock (VOD) live playback (`is_live_vod`): STRIP `#EXT-X-PLAYLIST-TYPE` & `#EXT-X-START` so hls.js starts at live edge (-32s)!
+        // - User DVR rewind / VOD replay (`!is_live_vod && !sliding_window`): KEEP `#EXT-X-PLAYLIST-TYPE:EVENT` for [0..duration] seeking!
+        let keep_event_for_dvr = !mapping.is_live_vod && !mapping.sliding_window;
+        let mut processed =
+            absolutize_media_playlist(&mapping.upstream_url, &raw_text, keep_event_for_dvr);
+        if mapping.sliding_window {
+            processed = m3u8::apply_sliding_window(&processed, 18);
+        } else if mapping.is_live_vod {
+            // Keep a generous 30-minute DVR window (180 x 10s segments) on Adblock (VOD) so 30h+ marathon
+            // streams never parse 11,000+ segments on every refresh while keeping full 30-min live rewind!
+            processed = m3u8::apply_sliding_window(&processed, 180);
+        }
+        if cfg.player.dmca_vod_audio_recovery {
+            let session = {
+                let mut map = state.dmca_sessions.write();
+                if map.len() > 24 && !map.contains_key(&mapping.channel) {
+                    map.retain(|k, _| k == &mapping.channel);
+                }
+                map.entry(mapping.channel.clone())
+                    .or_insert_with(|| Arc::new(VodAudioSession::new()))
+                    .clone()
+            };
+            let (rewritten, audio_state) =
+                dmca::process_vod_playlist(&session, twitch.http(), &mapping.upstream_url, &processed)
+                    .await;
+            *state.vod_audio.write() = audio_state;
+            processed = rewritten;
+        }
+        // Route CloudFront VOD/DVR segments through local streaming CORS proxy so WebView2 hls.js never gets CORS-blocked!
+        processed = rewrite_segments_to_cors_proxy(&state.base_url, &processed);
+        return m3u8_response(processed);
+    }
+
+    // Case B: Live Media Playlist
+    let shadow_arc = {
+        let mut map = state.shadows.write();
+        map.entry(mapping.channel.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(ChannelShadowState::new(&mapping.channel))))
+            .clone()
+    };
+
+    // - Swap normal, Vod fallback, Proxy mode, OR pure Audio-Only mode (`height == 0`, so Swap+ NEVER
+    //   attempts to splice an avc1 video+audio shadow into an audio-only AAC SourceBuffer!).
+    // - Swap+: exact XtraPlus TvShadowAdblock continuous URI-anchored 1080p60 Shadow HLS engine!
+    let is_audio_only_variant = mapping
+        .variant_meta
+        .as_ref()
+        .map(|v| v.height == 0)
+        .unwrap_or(false);
+    let use_swap_observer = should_use_swap_observer(cfg.adblock_mode)
+        || cfg.adblock_mode == AdblockMode::Vod
+        || cfg.adblock_mode == AdblockMode::Proxy
+        || is_audio_only_variant;
+
+    let output = if use_swap_observer {
+        let mut shadow = shadow_arc.lock().await;
+        shadow.process_swap_observer(&mapping.upstream_url, &raw_text, &mapping.quality_label)
+    } else {
+        process_swap_plus_playlist(
+            &shadow_arc,
+            &twitch,
+            &mapping.upstream_url,
+            &raw_text,
+            mapping.variant_meta.as_ref(),
+            &mapping.quality_label,
+        )
+        .await
+    };
+
+    // Publish real-time Adblock status & exact countdown telemetry to UI HUD
+    {
+        let shadow = shadow_arc.lock().await;
+        let mut st = state.status.write();
+        st.active = cfg.adblock_mode != AdblockMode::Off || cfg.proxies.net_proxy_enabled;
+        st.engine_name = state
+            .active_channel_engine
+            .read()
+            .get(&mapping.channel)
+            .cloned()
+            .unwrap_or_else(|| {
+                if use_swap_observer {
+                    "Swap".to_string()
+                } else {
+                    cfg.adblock_mode.short_label().to_string()
+                }
+            });
+        st.in_ad_break = shadow.in_ad_break;
+        st.swap_needs_backup = shadow.swap_needs_backup;
+        st.session_ads_blocked = shadow.ads_blocked_count;
+        st.current_ad_index = shadow.current_ad_index;
+        st.total_ads_in_break = shadow.total_ads_in_break;
+        st.ad_remaining_secs = shadow.ad_remaining_secs;
+        st.ad_total_secs = shadow.ad_total_secs;
+        st.ad_progress_pct = shadow.ad_progress_pct;
+        st.ad_start_wall_ms = shadow.ad_start_wall_ms;
+        st.ad_end_wall_ms = shadow.ad_end_wall_ms;
+        st.ad_roll_type = shadow.ad_roll_type.clone();
+        if !shadow.shadow_source_label.is_empty() && !use_swap_observer {
+            st.shadow_source_label = shadow.shadow_source_label.clone();
+        }
+        st.current_quality = if shadow.in_ad_break && !shadow.shadow_quality_label.is_empty() {
+            shadow.shadow_quality_label.clone()
+        } else {
+            mapping.quality_label.clone()
+        };
+    }
+
+    m3u8_response(output)
+}
+
+type TokenCacheKey = (String, String, String, bool, bool);
+static PLAYBACK_TOKEN_CACHE: once_cell::sync::Lazy<
+    parking_lot::Mutex<HashMap<TokenCacheKey, (xtra_twitch::PlaybackToken, std::time::Instant)>>,
+> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+async fn fetch_usher_master(
+    twitch: &TwitchClient,
+    channel: &str,
+    platform: &str,
+    player_type: &str,
+    use_android: bool,
+    include_token: bool,
+    supported_codecs: &str,
+    fast_bread: bool,
+) -> Result<(String, String)> {
+    let key: TokenCacheKey = (
+        channel.to_lowercase(),
+        platform.to_string(),
+        player_type.to_string(),
+        use_android,
+        include_token,
+    );
+    let cached_tok = {
+        let mut cache = PLAYBACK_TOKEN_CACHE.lock();
+        if let Some((tok, ts)) = cache.get(&key) {
+            if ts.elapsed() < Duration::from_secs(20) {
+                Some(tok.clone())
+            } else {
+                cache.remove(&key);
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let (tok, was_cached) = if let Some(t) = cached_tok {
+        (t, true)
+    } else {
+        let fresh = twitch
+            .fetch_stream_playback_token(channel, platform, player_type, use_android, include_token)
+            .await?;
+        let mut cache = PLAYBACK_TOKEN_CACHE.lock();
+        if cache.len() > 64 {
+            cache.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(20));
+        }
+        cache.insert(key.clone(), (fresh.clone(), std::time::Instant::now()));
+        (fresh, false)
+    };
+
+    let url = TwitchClient::build_usher_live_url_with_latency(
+        channel,
+        &tok,
+        supported_codecs,
+        platform,
+        fast_bread,
+    )?;
+    let resp = twitch.stream_http().get(&url).send().await?;
+    if resp.status().is_success() {
+        return Ok((url, resp.text().await?));
+    }
+
+    // If a cached token was rejected (403/404), evict and retry once with a fresh GQL token!
+    if was_cached {
+        PLAYBACK_TOKEN_CACHE.lock().remove(&key);
+        let fresh = twitch
+            .fetch_stream_playback_token(channel, platform, player_type, use_android, include_token)
+            .await?;
+        PLAYBACK_TOKEN_CACHE
+            .lock()
+            .insert(key, (fresh.clone(), std::time::Instant::now()));
+        let retry_url = TwitchClient::build_usher_live_url_with_latency(
+            channel,
+            &fresh,
+            supported_codecs,
+            platform,
+            fast_bread,
+        )?;
+        let retry_resp = twitch.stream_http().get(&retry_url).send().await?;
+        if retry_resp.status().is_success() {
+            return Ok((retry_url, retry_resp.text().await?));
+        }
+        return Err(anyhow!("Usher live HTTP {}", retry_resp.status()));
+    }
+
+    Err(anyhow!("Usher live HTTP {}", resp.status()))
+}
+
+/// Builds a crisp single-variant master playlist pointing at `chosen` via `/hls/live-raw`
+/// so hover previews start immediately at the exact chosen resolution (480p or 360p) without ever dropping to 160p.
+fn build_single_variant_preview_master(
+    base_url: &str,
+    master_url: &str,
+    filtered_master: &str,
+    chosen: &MasterVariant,
+) -> String {
+    let enc: String = url::form_urlencoded::byte_serialize(chosen.url.as_bytes()).collect();
+    let raw_url = format!("{base_url}/hls/live-raw?u={enc}");
+    let lines: Vec<&str> = filtered_master.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("#EXT-X-STREAM-INF:") {
+            if let Some(&u_line) = lines.get(i + 1) {
+                let abs = resolve_url(master_url, u_line.trim());
+                if abs == chosen.url {
+                    return format!("#EXTM3U\n#EXT-X-VERSION:3\n{}\n{}\n", trimmed, raw_url);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    let bw = chosen.bandwidth.max(800_000);
+    let w = if chosen.width > 0 { chosen.width } else { (chosen.height * 16) / 9 };
+    let h = chosen.height.max(360);
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH={bw},RESOLUTION={w}x{h}\n{raw_url}\n"
+    )
+}
+
+/// Reconstructs a multi-quality CloudFront master playlist directly from Twitch's storyboard/preview URL
+/// (used for both Sub-Only VOD Bypass and Adblock VOD / Live DVR).
+pub async fn build_sub_only_vod_master(
+    twitch: &TwitchClient,
+    seek_preview_url: Option<&str>,
+) -> Result<(String, String)> {
+    let sp = seek_preview_url.ok_or_else(|| anyhow!("Missing seekPreviewsURL for CloudFront bypass"))?;
+    let parsed = Url::parse(sp)?;
+    let host = parsed.host_str().ok_or_else(|| anyhow!("Invalid preview host"))?;
+    let path = parsed.path().trim_start_matches('/');
+    let vod_special_id = path
+        .split('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Missing VOD special ID in preview URL"))?;
+    let base_dir = format!("https://{host}/{vod_special_id}");
+
+    let candidates = [
+        ("chunked", "Source", 8_500_000, Some("1920x1080"), Some("60.000")),
+        ("1440p60", "1440p60", 8_200_000, Some("2560x1440"), Some("60.000")),
+        ("1080p60", "1080p60", 6_200_000, Some("1920x1080"), Some("60.000")),
+        ("720p60", "720p60", 3_400_000, Some("1280x720"), Some("60.000")),
+        ("480p30", "480p30", 1_420_000, Some("852x480"), Some("30.000")),
+        ("360p30", "360p30", 630_000, Some("640x360"), Some("30.000")),
+        ("audio_only", "Audio Only", 160_000, None, None),
+    ];
+
+    // Probe candidate qualities in parallel (fast HEAD checks)
+    let mut futs = Vec::new();
+    for (folder, name, bw, res, fps) in candidates {
+        let client = twitch.http().clone();
+        let url = format!("{base_dir}/{folder}/index-dvr.m3u8");
+        futs.push(async move {
+            let ok = client
+                .get(&url)
+                .header("Range", "bytes=0-256")
+                .timeout(std::time::Duration::from_secs(3))
+                .send()
+                .await
+                .map(|r| r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT)
+                .unwrap_or(false);
+            if ok {
+                Some((folder, name, bw, res, fps, url))
+            } else {
+                None
+            }
+        });
+    }
+
+    let results = futures_util::future::join_all(futs).await;
+    let found: Vec<_> = results.into_iter().flatten().collect();
+    if found.is_empty() {
+        return Err(anyhow!("No CloudFront VOD variants reachable at {base_dir}"));
+    }
+
+    let mut m3u8 = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
+    for (folder, name, bw, res, fps, url) in found {
+        if let (Some(r), Some(f)) = (res, fps) {
+            m3u8.push_str(&format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={bw},RESOLUTION={r},FRAME-RATE={f},VIDEO=\"{folder}\",NAME=\"{name}\"\n{url}\n"
+            ));
+        } else {
+            m3u8.push_str(&format!(
+                "#EXT-X-STREAM-INF:BANDWIDTH={bw},VIDEO=\"{folder}\",NAME=\"{name}\"\n{url}\n"
+            ));
+        }
+    }
+
+    Ok((format!("{base_dir}/master.m3u8"), m3u8))
+}
+
+fn strip_audio_only_variants(master_text: &str) -> String {
+    let lines: Vec<&str> = master_text.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("#EXT-X-STREAM-INF:") {
+            let is_audio = trimmed.contains("VIDEO=\"audio_only\"") || !trimmed.contains("RESOLUTION=");
+            if is_audio {
+                i += 2;
+                continue;
+            }
+            out.push(lines[i]);
+            if let Some(&u) = lines.get(i + 1) {
+                out.push(u);
+            }
+            i += 2;
+            continue;
+        }
+        if trimmed.starts_with("#EXT-X-MEDIA:") && trimmed.contains("audio_only") {
+            i += 1;
+            continue;
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    out.join("\n")
+}
+
+fn rewrite_master_to_live_raw(base_url: &str, master_url: &str, master_text: &str) -> String {
+    let mut out = String::with_capacity(master_text.len() + 512);
+    for line in master_text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let abs = resolve_url(master_url, trimmed);
+            let enc: String = url::form_urlencoded::byte_serialize(abs.as_bytes()).collect();
+            out.push_str(&format!("{base_url}/hls/live-raw?u={enc}"));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+async fn handle_live_raw_playlist(
+    State(state): State<ProxyState>,
+    Query(q): Query<RawUrlQuery>,
+) -> Response {
+    if !q.u.starts_with("https://") {
+        return cors_error(StatusCode::BAD_REQUEST, "Only HTTPS playlists allowed".into());
+    }
+    let twitch = state.twitch.read().clone();
+    let resp = match twitch.stream_http().get(&q.u).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            xtra_core::diag::error("NET", format!("/hls/live-raw HTTP {}", r.status()));
+            return cors_error(StatusCode::BAD_GATEWAY, format!("Live raw HTTP {}", r.status()));
+        }
+        Err(e) => {
+            xtra_core::diag::error("NET", format!("/hls/live-raw erreur: {e}"));
+            return cors_error(StatusCode::BAD_GATEWAY, format!("Live raw err: {e}"));
+        }
+    };
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return cors_error(StatusCode::BAD_GATEWAY, format!("Read err: {e}")),
+    };
+    // Keep segments pointing directly at `video-edge-*.hls.ttvnw.net` (zero segment proxying!),
+    // only absolutize relative URLs & `#EXT-X-MAP` URIs so hls.js loads cleanly with CORS!
+    let mut out = String::with_capacity(text.len() + 256);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXT-X-MAP:") {
+            out.push_str(&m3u8::absolutize_uri_attribute(&q.u, trimmed));
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            out.push_str(&resolve_url(&q.u, trimmed));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    m3u8_response(out)
+}
+
+fn rewrite_master_to_proxy(
+    state: &ProxyState,
+    channel: &str,
+    master_url: &str,
+    master_text: &str,
+    variants: &[m3u8::MasterVariant],
+    is_vod: bool,
+    is_live_vod: bool,
+    sliding_window: bool,
+) -> String {
+    let mut out = String::with_capacity(master_text.len() + 512);
+    let mut map = state.variants.write();
+    let now_ms = now_unix_ms();
+    if map.len() > 256 {
+        // Evict ONLY stale entries (>10 min unused) — NEVER clear active streams or Multi-Stream tiles!
+        let cutoff = now_ms.saturating_sub(10 * 60 * 1000);
+        map.retain(|_, v| {
+            v.channel == channel || v.last_used_ms.load(Ordering::Relaxed) >= cutoff
+        });
+        if map.len() > 512 {
+            let mut entries: Vec<(String, u64)> = map
+                .iter()
+                .filter(|(_, v)| v.channel != channel)
+                .map(|(k, v)| (k.clone(), v.last_used_ms.load(Ordering::Relaxed)))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let remove_n = entries.len() / 2;
+            for (k, _) in entries.into_iter().take(remove_n) {
+                map.remove(&k);
+            }
+        }
+    }
+
+    let mut variant_idx = 0usize;
+    for line in master_text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let abs = resolve_url(master_url, trimmed);
+            let meta = variants.get(variant_idx).cloned();
+            let label = meta
+                .as_ref()
+                .map(|v| v.label())
+                .unwrap_or_else(|| "Source".to_string());
+            variant_idx += 1;
+
+            let token = format!("v_{}_{}", channel, variant_idx);
+            map.insert(
+                token.clone(),
+                VariantMapping {
+                    channel: channel.to_string(),
+                    upstream_url: abs,
+                    is_vod,
+                    is_live_vod,
+                    sliding_window,
+                    quality_label: label,
+                    variant_meta: meta,
+                    last_used_ms: Arc::new(AtomicU64::new(now_ms)),
+                },
+            );
+            out.push_str(&format!("{}/variant/{token}.m3u8", state.base_url));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn absolutize_media_playlist(base_url: &str, text: &str, keep_event_for_dvr: bool) -> String {
+    let is_live_vod = !text.contains("#EXT-X-ENDLIST");
+    let has_playlist_type = text.contains("#EXT-X-PLAYLIST-TYPE:");
+    let mut injected_event = false;
+    let mut out = String::with_capacity(text.len() + 512);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        // When sliding_window (Multi-Stream/PiP) is on, strip EVENT/START so player starts at live edge;
+        // For full DVR rewind, KEEP (or inject) `#EXT-X-PLAYLIST-TYPE:EVENT` so hls.js seeks smoothly from 0..duration!
+        if !keep_event_for_dvr
+            && is_live_vod
+            && (trimmed.starts_with("#EXT-X-PLAYLIST-TYPE:EVENT")
+                || trimmed.starts_with("#EXT-X-START:"))
+        {
+            continue;
+        }
+        if keep_event_for_dvr && trimmed.starts_with("#EXT-X-START:") {
+            continue;
+        }
+        if trimmed.starts_with("#EXT-X-MAP:") {
+            out.push_str(&m3u8::absolutize_uri_attribute(base_url, trimmed));
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            out.push_str(&resolve_url(base_url, trimmed));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+        if keep_event_for_dvr && is_live_vod && !has_playlist_type && !injected_event && trimmed == "#EXTM3U" {
+            out.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n");
+            injected_event = true;
+        }
+    }
+    out
+}
+
+async fn handle_raw_playlist(
+    State(state): State<ProxyState>,
+    Query(q): Query<RawUrlQuery>,
+) -> Response {
+    if !q.u.starts_with("https://") {
+        return cors_error(StatusCode::BAD_REQUEST, "Only HTTPS playlists allowed".into());
+    }
+    let twitch = state.twitch.read().clone();
+    let resp = match twitch.http().get(&q.u).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => return cors_error(StatusCode::BAD_GATEWAY, format!("Playlist HTTP {}", r.status())),
+        Err(e) => return cors_error(StatusCode::BAD_GATEWAY, format!("Playlist err: {e}")),
+    };
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return cors_error(StatusCode::BAD_GATEWAY, format!("Read err: {e}")),
+    };
+    let abs = absolutize_media_playlist(&q.u, &text, true);
+    let proxied = rewrite_segments_to_cors_proxy(&state.base_url, &abs);
+    m3u8_response(proxied)
+}
+
+async fn handle_segment_proxy(
+    State(state): State<ProxyState>,
+    Query(q): Query<RawUrlQuery>,
+) -> Response {
+    if !q.u.starts_with("https://") {
+        return cors_error(StatusCode::BAD_REQUEST, "Only HTTPS segments allowed".into());
+    }
+    let twitch = state.twitch.read().clone();
+    let resp = match twitch.http().get(&q.u).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => return cors_error(r.status(), format!("Segment HTTP {}", r.status())),
+        Err(e) => return cors_error(StatusCode::BAD_GATEWAY, format!("Segment err: {e}")),
+    };
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("video/mp2t")
+        .to_string();
+    let body = Body::from_stream(resp.bytes_stream());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
+        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*")
+        .body(body)
+        .unwrap_or_else(|_| cors_error(StatusCode::INTERNAL_SERVER_ERROR, "Body error".into()))
+}
+
+fn expand_hls_proxy_template(
+    template: &str,
+    channel: &str,
+    supported_codecs: &str,
+    low_latency: bool,
+) -> String {
+    // Exact XtraPlus ExoPlayerService.buildCustomProxyUrl() parity:
+    // Luminous, Nadeko, and PerfProd expect `/live/$channel?allow_source=true&...` WITHOUT `.m3u8`!
+    let mut s = template
+        .trim()
+        .replace("$channel", channel)
+        .replace("{channel}", channel);
+    if !s.starts_with("http://") && !s.starts_with("https://") {
+        s = format!("https://{s}");
+    }
+    if let Ok(mut parsed) = url::Url::parse(&s) {
+        let existing_keys: std::collections::HashSet<String> = parsed
+            .query_pairs()
+            .map(|(k, _)| k.to_string())
+            .collect();
+        {
+            let mut qp = parsed.query_pairs_mut();
+            if !existing_keys.contains("allow_source") {
+                qp.append_pair("allow_source", "true");
+            }
+            if !existing_keys.contains("allow_audio_only") {
+                qp.append_pair("allow_audio_only", "true");
+            }
+            if low_latency && !existing_keys.contains("fast_bread") {
+                qp.append_pair("fast_bread", "true");
+            }
+            if !existing_keys.contains("include_unavailable") {
+                qp.append_pair("include_unavailable", "true");
+            }
+            let codecs = supported_codecs.trim();
+            if !codecs.is_empty() && !existing_keys.contains("supported_codecs") {
+                qp.append_pair("supported_codecs", codecs);
+            }
+        }
+        return parsed.to_string();
+    }
+    s
+}
+
+#[cfg(test)]
+mod proxy_url_tests {
+    use super::expand_hls_proxy_template;
+
+    #[test]
+    fn expands_luminous_and_nadeko_without_m3u8_and_with_xtraplus_params() {
+        let url = expand_hls_proxy_template(
+            "eu.luminous.dev/live/$channel",
+            "byilhann",
+            "av1,h265,h264",
+            true,
+        );
+        assert!(url.starts_with("https://eu.luminous.dev/live/byilhann?"));
+        assert!(!url.contains(".m3u8"));
+        assert!(url.contains("allow_source=true"));
+        assert!(url.contains("allow_audio_only=true"));
+        assert!(url.contains("fast_bread=true"));
+        assert!(url.contains("include_unavailable=true"));
+        assert!(url.contains("supported_codecs="));
+    }
+}
+
+fn rewrite_segments_to_cors_proxy(base_url: &str, text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 1024);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#EXT-X-MAP:") {
+            if let Some(start) = trimmed.find("URI=\"") {
+                let after = &trimmed[start + 5..];
+                if let Some(end) = after.find('"') {
+                    let orig = &after[..end];
+                    if orig.starts_with("https://") {
+                        let enc: String = url::form_urlencoded::byte_serialize(orig.as_bytes()).collect();
+                        let rep = format!("{base_url}/hls/seg?u={enc}");
+                        out.push_str(&trimmed[..start + 5]);
+                        out.push_str(&rep);
+                        out.push_str(&after[end..]);
+                        out.push('\n');
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+        } else if trimmed.starts_with("https://") {
+            let enc: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+            out.push_str(&format!("{base_url}/hls/seg?u={enc}"));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn m3u8_response(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn cors_error(status: StatusCode, msg: String) -> Response {
+    (
+        status,
+        [
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+        ],
+        msg,
+    )
+        .into_response()
+}

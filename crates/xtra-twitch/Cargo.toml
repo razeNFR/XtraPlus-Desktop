@@ -1,0 +1,19 @@
+[package]
+name = "xtra-twitch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+xtra-core = { path = "../xtra-core" }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }

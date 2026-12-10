@@ -1,0 +1,880 @@
+'use strict';
+
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  protocol,
+  screen,
+  shell,
+  clipboard,
+  Menu,
+  net,
+} = require('electron');
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
+
+// ---------------------------------------------------------------------------
+// Chromium / GPU / HEVC / Audio / Playback switches (MUST run before app.whenReady)
+// ---------------------------------------------------------------------------
+app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('enable-accelerated-video-decode');
+
+// Register secure custom origin `xtra://app/...` so localStorage, WebAudio,
+// MediaSource, and hls.js Blob Workers work identically to Tauri's http://tauri.localhost
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'xtra',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
+// ---------------------------------------------------------------------------
+// Paths & Single-instance lock
+// ---------------------------------------------------------------------------
+const ROOT_DIR = path.resolve(__dirname, '..');
+const UI_DIR = path.join(ROOT_DIR, 'ui');
+const ICON_PATH = path.join(__dirname, 'icons', 'icon.ico');
+const SMOKE_TEST = process.argv.includes('--smoke-test');
+
+const gotLock = SMOKE_TEST ? true : app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state
+// ---------------------------------------------------------------------------
+let mainWindow = null;
+let pipWindow = null;
+let loginWindow = null;
+let activateWindow = null;
+let clipWindow = null;
+
+let pipSession = null;
+
+let backendProc = null;
+let backendPort = 0;
+let backendToken = crypto.randomBytes(24).toString('hex');
+let eventsReq = null;
+let shuttingDown = false;
+const backendHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+
+function resolveBackendBinary() {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'bin', 'xtra-backend.exe');
+  }
+  const rel = path.join(ROOT_DIR, 'target', 'release', 'xtra-backend.exe');
+  if (fs.existsSync(rel)) return rel;
+  const dbg = path.join(ROOT_DIR, 'target', 'debug', 'xtra-backend.exe');
+  if (fs.existsSync(dbg)) return dbg;
+  return rel;
+}
+
+function getCleanChromeUserAgent(win) {
+  const raw = win ? win.webContents.getUserAgent() : app.userAgentFallback || '';
+  return raw
+    .replace(/\s*Electron\/[^\s]+/g, '')
+    .replace(/\s*xtraplus-desktop-electron\/[^\s]+/gi, '')
+    .replace(/\s*XtraPlus\s*Desktop[^/\s]*\/[^\s]+/gi, '');
+}
+
+// ---------------------------------------------------------------------------
+// Rust sidecar (`xtra-backend.exe`) lifecycle + HTTP/NDJSON bridge
+// ---------------------------------------------------------------------------
+function startBackend() {
+  return new Promise((resolve, reject) => {
+    const binPath = resolveBackendBinary();
+    if (!fs.existsSync(binPath)) {
+      return reject(new Error(`Backend Rust introuvable : ${binPath}`));
+    }
+
+    const child = spawn(
+      binPath,
+      ['--parent-pid', String(process.pid), '--host-exe', path.basename(process.execPath)],
+      {
+        env: {
+          ...process.env,
+          XTRA_BACKEND_TOKEN: backendToken,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      }
+    );
+    backendProc = child;
+
+    let settled = false;
+    let stdoutBuf = '';
+
+    const timeout = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('Délai dépassé au démarrage de xtra-backend.exe'));
+      }
+    }, 15000);
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk;
+      let idx;
+      while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, idx).trim();
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg && msg.ready && msg.port) {
+            backendPort = Number(msg.port);
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              resolve(msg);
+            }
+          }
+        } catch (_) {
+          // Non-JSON log line
+        }
+      }
+    });
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (!app.isPackaged) {
+        process.stderr.write(`[xtra-backend] ${chunk}`);
+      }
+    });
+
+    child.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timeout);
+        reject(err);
+      }
+    });
+
+    child.on('exit', (code) => {
+      backendProc = null;
+      if (!settled) {
+        settled = true;
+        clearTimeout(timeout);
+        reject(new Error(`xtra-backend.exe s'est arrêté prématurément (code ${code})`));
+      } else if (!shuttingDown) {
+        console.error(`[electron] xtra-backend exited unexpectedly (code ${code})`);
+      }
+    });
+  });
+}
+
+function stopBackend() {
+  shuttingDown = true;
+  if (eventsReq) {
+    try { eventsReq.destroy(); } catch (_) {}
+    eventsReq = null;
+  }
+  try { backendHttpAgent.destroy(); } catch (_) {}
+  if (backendProc && !backendProc.killed) {
+    try { backendProc.kill(); } catch (_) {}
+    backendProc = null;
+  }
+}
+
+function callRustRpc(cmd, args = {}) {
+  return new Promise((resolve, reject) => {
+    if (!backendPort) {
+      return reject(new Error('Backend Rust non démarré'));
+    }
+    const payload = Buffer.from(JSON.stringify(args || {}), 'utf8');
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: backendPort,
+        path: `/rpc/${encodeURIComponent(cmd)}`,
+        method: 'POST',
+        agent: backendHttpAgent,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': payload.length,
+          'X-Xtra-Token': backendToken,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (!raw) return resolve(null);
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && parsed.ok === true) {
+              return resolve(parsed.data);
+            }
+            return reject(new Error(parsed?.error || `RPC error (${res.statusCode})`));
+          } catch (e) {
+            return reject(new Error(`Réponse RPC invalide pour ${cmd}: ${e.message}`));
+          }
+        });
+      }
+    );
+    req.on('error', (err) => reject(err));
+    req.write(payload);
+    req.end();
+  });
+}
+
+function emitToWindow(win, event, payload) {
+  if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+    win.webContents.send('xtra:event', { event, payload });
+  }
+}
+
+function emitToAll(event, payload) {
+  emitToWindow(mainWindow, event, payload);
+  emitToWindow(pipWindow, event, payload);
+}
+
+function connectBackendEvents() {
+  if (!backendPort || shuttingDown) return;
+  const req = http.get(
+    {
+      hostname: '127.0.0.1',
+      port: backendPort,
+      path: `/events?token=${encodeURIComponent(backendToken)}`,
+      headers: { 'X-Xtra-Token': backendToken },
+    },
+    (res) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          try {
+            const ev = JSON.parse(line);
+            if (!ev || !ev.event) continue;
+            if (ev.event === 'close-activate-window') {
+              if (activateWindow && !activateWindow.isDestroyed()) {
+                activateWindow.close();
+              }
+              continue;
+            }
+            if (ev.target === 'main') emitToWindow(mainWindow, ev.event, ev.payload);
+            else if (ev.target === 'pip') emitToWindow(pipWindow, ev.event, ev.payload);
+            else emitToAll(ev.event, ev.payload);
+          } catch (_) {}
+        }
+      });
+      res.on('end', () => {
+        if (!shuttingDown) {
+          setTimeout(connectBackendEvents, 1000);
+        }
+      });
+    }
+  );
+  req.on('error', () => {
+    if (!shuttingDown) {
+      setTimeout(connectBackendEvents, 1000);
+    }
+  });
+  eventsReq = req;
+}
+
+// ---------------------------------------------------------------------------
+// Native Electron windows (Main, PiP, Twitch Login, Device Activate, Clip)
+// ---------------------------------------------------------------------------
+function createMainWindow() {
+  Menu.setApplicationMenu(null);
+
+  mainWindow = new BrowserWindow({
+    title: 'XtraPlus Desktop (Electron)',
+    width: 1440,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 680,
+    backgroundColor: '#0e0e10',
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    show: !SMOKE_TEST,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required',
+    },
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    if (frameName === 'xtra-pip') {
+      const display =
+        mainWindow && !mainWindow.isDestroyed()
+          ? screen.getDisplayMatching(mainWindow.getBounds())
+          : screen.getPrimaryDisplay();
+      const wa = display.workArea;
+      const pipW = 480;
+      const pipH = 270;
+      const px = Math.round(wa.x + Math.max(24, wa.width - pipW - 24));
+      const py = Math.round(wa.y + Math.max(24, wa.height - pipH - 24));
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          title: 'XtraPlus PiP',
+          width: pipW,
+          height: pipH,
+          minWidth: 260,
+          minHeight: 146,
+          x: px,
+          y: py,
+          frame: false,
+          alwaysOnTop: true,
+          resizable: true,
+          skipTaskbar: true,
+          backgroundColor: '#000000',
+          icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+          autoHideMenuBar: true,
+          webPreferences: {
+            preload: path.join(__dirname, 'preload.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: false,
+            backgroundThrottling: false,
+            autoplayPolicy: 'no-user-gesture-required',
+          },
+        },
+      };
+    }
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('did-create-window', (childWin, details) => {
+    if (details.frameName === 'xtra-pip') {
+      pipWindow = childWin;
+      childWin.setAlwaysOnTop(true, 'floating');
+      childWin.on('closed', () => {
+        if (pipWindow === childWin) pipWindow = null;
+      });
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    if (pipWindow && !pipWindow.isDestroyed()) {
+      pipWindow.destroy();
+    }
+    if (loginWindow && !loginWindow.isDestroyed()) {
+      loginWindow.destroy();
+    }
+    if (activateWindow && !activateWindow.isDestroyed()) {
+      activateWindow.destroy();
+    }
+    if (clipWindow && !clipWindow.isDestroyed()) {
+      clipWindow.destroy();
+    }
+    mainWindow = null;
+  });
+
+  mainWindow.loadURL('xtra://app/index.html');
+  return mainWindow;
+}
+
+async function handleOpenWebLogin() {
+  if (loginWindow && !loginWindow.isDestroyed()) {
+    loginWindow.focus();
+    return null;
+  }
+
+  loginWindow = new BrowserWindow({
+    title: 'Connexion Twitch — XtraPlus Desktop',
+    width: 520,
+    height: 720,
+    backgroundColor: '#0e0e10',
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    autoHideMenuBar: true,
+    webPreferences: {
+      partition: 'persist:twitch-auth',
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  const ua = getCleanChromeUserAgent(loginWindow);
+  let captured = false;
+
+  const tryCaptureCookie = async () => {
+    if (captured || !loginWindow || loginWindow.isDestroyed()) return;
+    try {
+      const cookies = await loginWindow.webContents.session.cookies.get({
+        url: 'https://www.twitch.tv',
+        name: 'auth-token',
+      });
+      const hit = cookies.find((c) => c.name === 'auth-token' && c.value && c.value.trim());
+      if (hit) {
+        captured = true;
+        const token = hit.value.trim();
+        try {
+          await callRustRpc('complete_web_login', { token });
+          if (loginWindow && !loginWindow.isDestroyed()) {
+            loginWindow.close();
+          }
+        } catch (err) {
+          captured = false;
+          console.error('[login] validate failed:', err.message);
+        }
+      }
+    } catch (_) {}
+  };
+
+  const pollTimer = setInterval(tryCaptureCookie, 1200);
+  const cookieListener = (_ev, cookie, _cause, removed) => {
+    if (!removed && cookie && cookie.name === 'auth-token' && cookie.domain.includes('twitch.tv')) {
+      tryCaptureCookie();
+    }
+  };
+  loginWindow.webContents.session.cookies.on('changed', cookieListener);
+
+  loginWindow.on('closed', () => {
+    clearInterval(pollTimer);
+    try {
+      loginWindow?.webContents?.session?.cookies?.removeListener('changed', cookieListener);
+    } catch (_) {}
+    loginWindow = null;
+  });
+
+  await loginWindow.loadURL('https://www.twitch.tv/login', { userAgent: ua });
+  return null;
+}
+
+async function handleStartCodeLogin() {
+  const sess = await callRustRpc('start_code_login', {});
+  if (sess && sess.user_code) {
+    try { clipboard.writeText(sess.user_code); } catch (_) {}
+  }
+  if (sess && sess.verification_uri) {
+    if (activateWindow && !activateWindow.isDestroyed()) {
+      activateWindow.close();
+    }
+    activateWindow = new BrowserWindow({
+      title: `Code Twitch : ${sess.user_code} — XtraPlus Desktop`,
+      width: 520,
+      height: 680,
+      backgroundColor: '#0e0e10',
+      icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+      autoHideMenuBar: true,
+      webPreferences: {
+        partition: 'persist:twitch-auth',
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    const ua = getCleanChromeUserAgent(activateWindow);
+    activateWindow.on('closed', () => {
+      activateWindow = null;
+    });
+    activateWindow.loadURL(sess.verification_uri, { userAgent: ua }).catch(() => {});
+  }
+  return sess;
+}
+
+async function handleCreateAndOpenClip(args) {
+  const editUrl = await callRustRpc('create_clip_url', args);
+  if (clipWindow && !clipWindow.isDestroyed()) {
+    clipWindow.close();
+  }
+  const login = args.channelLogin || args.channel_login || 'Twitch';
+  clipWindow = new BrowserWindow({
+    title: `Créer un clip — ${login}`,
+    width: 1060,
+    height: 760,
+    backgroundColor: '#0e0e10',
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    autoHideMenuBar: true,
+    webPreferences: {
+      partition: 'persist:twitch-auth',
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  const ua = getCleanChromeUserAgent(clipWindow);
+  clipWindow.on('closed', () => {
+    clipWindow = null;
+  });
+  clipWindow.loadURL(editUrl, { userAgent: ua }).catch(() => {});
+  return editUrl;
+}
+
+// ---------------------------------------------------------------------------
+// Floating External PiP Window (exact parity with Tauri version)
+// ---------------------------------------------------------------------------
+function handleOpenPipWindow(args) {
+  const session = args.session || args;
+  pipSession = { ...session };
+
+  if (pipWindow && !pipWindow.isDestroyed()) {
+    pipWindow.setTitle(session.channel_name || 'XtraPlus PiP');
+    if (pipWindow.isMinimized()) pipWindow.restore();
+    pipWindow.show();
+    pipWindow.focus();
+    emitToWindow(pipWindow, 'pip-update', pipSession);
+    return null;
+  }
+
+  const display =
+    mainWindow && !mainWindow.isDestroyed()
+      ? screen.getDisplayMatching(mainWindow.getBounds())
+      : screen.getPrimaryDisplay();
+  const wa = display.workArea;
+  const pipW = 480;
+  const pipH = 270;
+  const px = Math.round(wa.x + Math.max(24, wa.width - pipW - 24));
+  const py = Math.round(wa.y + Math.max(24, wa.height - pipH - 24));
+
+  pipWindow = new BrowserWindow({
+    title: session.channel_name || 'XtraPlus PiP',
+    width: pipW,
+    height: pipH,
+    minWidth: 260,
+    minHeight: 146,
+    x: px,
+    y: py,
+    frame: false,
+    alwaysOnTop: true,
+    resizable: true,
+    skipTaskbar: true,
+    show: false,
+    backgroundColor: '#000000',
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      autoplayPolicy: 'no-user-gesture-required',
+    },
+  });
+
+  pipWindow.setAlwaysOnTop(true, 'floating');
+
+  pipWindow.on('closed', () => {
+    const hadSession = Boolean(pipSession);
+    pipSession = null;
+    pipWindow = null;
+    if (hadSession) {
+      emitToWindow(mainWindow, 'pip-closed', {
+        return_to_main: false,
+        current_time: -1.0,
+      });
+    }
+  });
+
+  pipWindow.loadURL('xtra://app/pip.html');
+  return null;
+}
+
+function handleClosePipWindow(args = {}) {
+  const ret = Boolean(args.returnToMain ?? args.return_to_main ?? false);
+  const ct = Number(args.currentTime ?? args.current_time ?? -1.0);
+  const hadSession = Boolean(pipSession);
+  pipSession = null;
+
+  if (pipWindow && !pipWindow.isDestroyed()) {
+    pipWindow.destroy();
+    pipWindow = null;
+  }
+  if (hadSession) {
+    emitToWindow(mainWindow, 'pip-closed', {
+      return_to_main: ret,
+      current_time: ct,
+    });
+  }
+  if (ret && mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  return null;
+}
+
+function handlePipSyncVolume(args = {}) {
+  const volume_percent = Number(args.volumePercent ?? args.volume_percent ?? 80);
+  const muted = Boolean(args.muted);
+  const fromPip = Boolean(args.fromPip ?? args.from_pip ?? false);
+  if (pipSession) {
+    pipSession.volume_percent = volume_percent;
+    pipSession.muted = muted;
+  }
+  const payload = { volume_percent, muted };
+  if (fromPip) {
+    emitToWindow(mainWindow, 'pip-volume-changed', payload);
+  } else {
+    emitToWindow(pipWindow, 'pip-volume-from-main', payload);
+  }
+  return null;
+}
+
+function handlePipNotifyReady() {
+  if (pipWindow && !pipWindow.isDestroyed()) {
+    pipWindow.show();
+    pipWindow.focus();
+  }
+  emitToWindow(mainWindow, 'pip-ready', null);
+  return null;
+}
+
+async function handlePipStartDragging() {
+  if (!pipWindow || pipWindow.isDestroyed()) return null;
+  if (process.platform === 'win32') {
+    try {
+      const buf = pipWindow.getNativeWindowHandle();
+      const hwnd =
+        buf.length >= 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
+      await callRustRpc('win32_start_drag', { hwnd });
+    } catch (_) {}
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// IPC Router (matches every Tauri invoke() call 1:1)
+// ---------------------------------------------------------------------------
+ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
+  switch (cmd) {
+    case 'open_web_login':
+      return handleOpenWebLogin();
+    case 'start_code_login':
+      return handleStartCodeLogin();
+    case 'create_and_open_clip':
+      return handleCreateAndOpenClip(args);
+    case 'open_pip_window':
+      return handleOpenPipWindow(args);
+    case 'get_pip_session':
+      return pipSession;
+    case 'close_pip_window':
+      return handleClosePipWindow(args);
+    case 'pip_sync_volume':
+      return handlePipSyncVolume(args);
+    case 'pip_notify_ready':
+      return handlePipNotifyReady();
+    case 'pip_toggle_play':
+      emitToWindow(mainWindow, 'pip-toggle-play', null);
+      return null;
+    case 'pip_sync_play_state':
+      emitToWindow(pipWindow, 'pip-play-state', Boolean(args.paused));
+      return null;
+    case 'pip_start_dragging':
+      return handlePipStartDragging();
+    case 'pip_get_bounds':
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        return pipWindow.getBounds();
+      }
+      return null;
+    case 'pip_set_bounds':
+      if (pipWindow && !pipWindow.isDestroyed() && args) {
+        const cur = pipWindow.getBounds();
+        pipWindow.setBounds({
+          x: Math.round(Number.isFinite(Number(args.x)) ? Number(args.x) : cur.x),
+          y: Math.round(Number.isFinite(Number(args.y)) ? Number(args.y) : cur.y),
+          width: Math.max(260, Math.round(Number.isFinite(Number(args.width)) ? Number(args.width) : cur.width)),
+          height: Math.max(146, Math.round(Number.isFinite(Number(args.height)) ? Number(args.height) : cur.height)),
+        });
+      }
+      return null;
+    case 'pip_set_title':
+      if (pipWindow && !pipWindow.isDestroyed() && typeof args?.title === 'string') {
+        pipWindow.setTitle(args.title);
+      }
+      return null;
+    case 'focus_main_window':
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+      return null;
+    case 'get_electron_diag': {
+      let gpuFeatures = {};
+      let gpuInfo = null;
+      try { gpuFeatures = app.getGPUFeatureStatus(); } catch (_) {}
+      try { gpuInfo = await app.getGPUInfo('basic'); } catch (_) {}
+      return {
+        electron: process.versions.electron || '',
+        chrome: process.versions.chrome || '',
+        gpuFeatures,
+        gpuDevice: gpuInfo?.gpuDevice?.[0] || null,
+        auxAttributes: gpuInfo?.auxAttributes || null,
+      };
+    }
+    case 'copy_to_clipboard':
+      if (typeof args.text === 'string') {
+        clipboard.writeText(args.text);
+        return null;
+      }
+      return callRustRpc(cmd, args);
+    default:
+      return callRustRpc(cmd, args);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// App bootstrap
+// ---------------------------------------------------------------------------
+app.on('second-instance', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+});
+
+app.on('before-quit', () => {
+  stopBackend();
+});
+
+app.on('window-all-closed', () => {
+  stopBackend();
+  app.quit();
+});
+
+app.whenReady().then(async () => {
+  // Serve `ui/` safely over `xtra://app/...`
+  protocol.handle('xtra', (request) => {
+    const parsed = new URL(request.url);
+    let relPath = decodeURIComponent(parsed.pathname || '/index.html');
+    if (relPath === '/' || relPath === '') relPath = '/index.html';
+    const fullPath = path.normalize(path.join(UI_DIR, relPath));
+    if (fullPath !== UI_DIR && !fullPath.startsWith(UI_DIR + path.sep)) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return net.fetch(pathToFileURL(fullPath).toString());
+  });
+
+  try {
+    const info = await startBackend();
+    console.log(
+      `[electron] Rust backend ready (rpc=127.0.0.1:${info.port}, hls_proxy=127.0.0.1:${info.proxy_port}, nv_drs=${info.nv_drs || 'none'})`
+    );
+    if (
+      info.nv_drs === 'created' &&
+      !SMOKE_TEST &&
+      !process.argv.includes('--nv-drs-relaunched')
+    ) {
+      console.log(
+        '[electron] NVIDIA DRS profile created — relaunching once so GPU process applies it immediately'
+      );
+      stopBackend();
+      app.relaunch({ args: process.argv.slice(1).concat(['--nv-drs-relaunched']) });
+      app.exit(0);
+      return;
+    }
+    connectBackendEvents();
+  } catch (err) {
+    console.error('[electron] Failed to start Rust backend:', err);
+    app.quit();
+    return;
+  }
+
+  const win = createMainWindow();
+
+  if (SMOKE_TEST) {
+    const consoleErrors = [];
+    win.webContents.on('console-message', (_ev, level, message) => {
+      if (level >= 2) consoleErrors.push({ level, message });
+    });
+    win.webContents.once('did-finish-load', async () => {
+      try {
+        await new Promise((r) => setTimeout(r, 2000));
+        const report = await win.webContents.executeJavaScript(`(async () => {
+          const mse = typeof MediaSource !== 'undefined';
+          const h264 = mse && MediaSource.isTypeSupported('video/mp4; codecs="avc1.64002a"');
+          const hevcHvc1 = mse && MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"');
+          const hevcHev1 = mse && MediaSource.isTypeSupported('video/mp4; codecs="hev1.1.6.L120.90"');
+          const hevcMain10 = mse && MediaSource.isTypeSupported('video/mp4; codecs="hvc1.2.4.L120.B0"');
+          const av1 = mse && MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"');
+          const hlsSupported = Boolean(window.Hls && window.Hls.isSupported());
+          let hlsWorkerOk = false;
+          try {
+            const h = new window.Hls({ enableWorker: true });
+            h.destroy();
+            hlsWorkerOk = true;
+          } catch (_) {}
+          let mcHevc = null;
+          if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
+            mcHevc = await navigator.mediaCapabilities.decodingInfo({
+              type: 'media-source',
+              video: {
+                contentType: 'video/mp4; codecs="hvc1.1.6.L120.90"',
+                width: 2560,
+                height: 1440,
+                bitrate: 10000000,
+                framerate: 60,
+              }
+            });
+          }
+          const boot = await window.__TAURI__.core.invoke('get_bootstrap');
+          const sys = await window.__TAURI__.core.invoke('get_system_static_info');
+          const tel = await window.__TAURI__.core.invoke('sample_app_telemetry');
+
+          // Live test of frameless Electron PiP window creation + drag bounds (while keeping #mainVideo intact!)
+          let pipTest = { opened: false, videoIntact: false, dragged: false, closed: false };
+          const v = document.getElementById('mainVideo');
+          const stage = document.getElementById('videoStage');
+          const pw = window.open('about:blank', 'xtra-pip');
+          if (pw && pw.document && v && stage) {
+            pipTest.opened = true;
+            pw.document.open();
+            pw.document.write('<!doctype html><html><body style="margin:0;background:#000"><video id="pipVideo" muted autoplay playsinline></video></body></html>');
+            pw.document.close();
+            pipTest.videoIntact = v.parentElement === stage && v.ownerDocument === document;
+            await new Promise((r) => setTimeout(r, 150));
+            const b1 = await window.__TAURI__.core.invoke('pip_get_bounds');
+            if (b1 && b1.width > 0) {
+              await window.__TAURI__.core.invoke('pip_set_bounds', { x: b1.x - 40, y: b1.y - 30, width: b1.width, height: b1.height });
+              const b2 = await window.__TAURI__.core.invoke('pip_get_bounds');
+              pipTest.dragged = Boolean(b2 && b2.x === b1.x - 40 && b2.y === b1.y - 30 && b2.width === b1.width && b2.height === b1.height);
+            }
+            pw.close();
+            pipTest.closed = true;
+          }
+
+          return {
+            title: document.title,
+            runtime: window.__XTRA_RUNTIME__,
+            hlsSupported,
+            hlsWorkerOk,
+            pipTest,
+            codecs: { h264, hevcHvc1, hevcHev1, hevcMain10, av1, mcHevc },
+            bootstrap: { version: boot.version, proxy_port: boot.proxy_port, accounts: boot.accounts.length },
+            sys: { gpu: sys.gpu_name, cpu: sys.cpu_name },
+            telemetry: tel,
+          };
+        })()`);
+        report.consoleErrors = consoleErrors;
+        console.log('SMOKE_REPORT=' + JSON.stringify(report));
+      } catch (err) {
+        console.error('SMOKE_ERROR=', err);
+      } finally {
+        stopBackend();
+        app.quit();
+      }
+    });
+  }
+});

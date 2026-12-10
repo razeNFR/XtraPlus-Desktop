@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XtraPlus Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="vendor/hls.min.js"></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Clean, Sober Topbar (Real XtraPlus Logo + Search + Real Account Avatar Menu) -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btnToggleSidebar" class="icon-btn" data-i18n-title="tt_toggle_sidebar" title="Plier / déplier la barre latérale"></button>
+        <div class="brand" id="brandHome" role="button" tabindex="0">
+          <img src="icon.png" class="brand-logo" alt="XtraPlus" />
+          <span class="brand-name">XtraPlus</span>
+        </div>
+      </div>
+
+      <div class="search-wrap">
+        <form id="searchForm" class="search-box">
+          <span class="search-icon" id="searchIconSlot"></span>
+          <input id="searchInput" type="text" autocomplete="off" spellcheck="false"
+                 data-i18n-placeholder="search_placeholder"
+                 placeholder="Rechercher un streamer, une catégorie ou coller un lien twitch.tv/..." />
+          <kbd class="kbd-hint">Ctrl+K</kbd>
+        </form>
+        <div id="searchAutocomplete" class="search-ac-dropdown hidden" role="listbox"></div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="popover-anchor">
+          <button id="btnTopDrops" class="icon-btn topbar-badge-btn" data-i18n-title="tt_drops" title="Drops & Récompenses">
+            <span id="topDropsIcon"></span>
+            <span id="topDropsBadge" class="topbar-count-pill hidden">0</span>
+          </button>
+          <div id="dropsPopover" class="drops-popover hidden"></div>
+        </div>
+        <div class="popover-anchor">
+          <button id="btnTopWhispers" class="icon-btn topbar-badge-btn" data-i18n-title="tt_whispers" title="Chuchotements">
+            <span id="topWhispersIcon"></span>
+            <span id="topWhispersBadge" class="topbar-count-pill hidden">0</span>
+          </button>
+          <div id="whispersPopover" class="whispers-panel hidden"></div>
+        </div>
+        <button id="btnThemeQuick" class="icon-btn" data-i18n-title="tt_theme_quick" title="Changer de thème (Sombre / AMOLED / Clair)"></button>
+        <div class="popover-anchor">
+          <button id="btnAccount" class="account-btn">
+            <img id="accountAvatarImg" class="account-avatar-img hidden" alt="" />
+            <span id="accountAvatarFallback" class="avatar-dot"></span>
+            <span id="accountLabel" data-i18n="guest">Invité</span>
+          </button>
+          <div id="accountDropdown" class="account-dropdown hidden"></div>
+        </div>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Left Collapsible Sidebar (Twitch-Style: Chaînes suivies + Hors ligne + Chaînes live + Similaires) -->
+      <aside id="sidebar" class="sidebar">
+        <nav class="nav-list" id="mainNav"></nav>
+
+        <div class="sidebar-divider"></div>
+
+        <div class="sidebar-scroll">
+          <div class="sidebar-section-header">
+            <span class="sidebar-section-title" data-i18n="sec_followed">CHAÎNES SUIVIES</span>
+            <div class="sidebar-hdr-actions">
+              <button id="btnSidebarSort" class="icon-btn small" data-i18n-title="tt_sort_sidebar" title="Trier (Spectateurs / A–Z)"></button>
+              <button id="btnSidebarToggleOffline" class="icon-btn small" data-i18n-title="tt_toggle_offline" title="Afficher / masquer hors ligne"></button>
+              <button id="btnRefreshFollows" class="icon-btn small" data-i18n-title="tt_refresh_follows" title="Actualiser les suivis"></button>
+            </div>
+          </div>
+          <div id="sidebarFollows" class="sidebar-follows"></div>
+          <button id="btnSidebarFollowsMore" class="sidebar-more-btn hidden" type="button" data-i18n="show_more">Afficher plus</button>
+
+          <div id="sidebarSimilarSection" class="sidebar-extra-sec hidden">
+            <div class="sidebar-divider" style="margin:8px 4px"></div>
+            <div class="sidebar-section-header">
+              <span id="sidebarSimilarTitle" class="sidebar-section-title" data-i18n="sec_similar">REGARDENT AUSSI</span>
+              <button id="btnSidebarHideSimilar" class="icon-btn small" data-i18n-title="tt_hide_section" title="Masquer cette section"></button>
+            </div>
+            <div id="sidebarSimilar" class="sidebar-follows"></div>
+            <button id="btnSidebarSimilarMore" class="sidebar-more-btn hidden" type="button" data-i18n="show_more">Afficher plus</button>
+          </div>
+
+          <div id="sidebarRecSection" class="sidebar-extra-sec">
+            <div class="sidebar-divider" style="margin:8px 4px"></div>
+            <div class="sidebar-section-header">
+              <span class="sidebar-section-title" data-i18n="sec_recommended">CHAÎNES LIVE</span>
+              <button id="btnSidebarHideRec" class="icon-btn small" data-i18n-title="tt_hide_rec" title="Masquer les chaînes recommandées"></button>
+            </div>
+            <div id="sidebarRecommended" class="sidebar-follows"></div>
+            <button id="btnSidebarRecMore" class="sidebar-more-btn hidden" type="button" data-i18n="show_more">Afficher plus</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Viewport -->
+      <main id="mainContent" class="main-content">
+        <!-- CUSTOMIZABLE XTRAPLUS HOME DASHBOARD VIEW -->
+        <section id="view-dashboard" class="view-section active">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title" data-i18n="nav_home">Accueil</h1>
+              <p class="page-subtitle" data-i18n="dash_subtitle">Votre tableau de bord Twitch personnalisable</p>
+            </div>
+            <div class="toolbar-group">
+              <button id="btnCustomizeHome" class="btn secondary"></button>
+              <button id="btnRefreshDash" class="btn secondary"></button>
+            </div>
+          </div>
+          <div id="dashboardRows" class="dash-rows"></div>
+        </section>
+
+        <!-- POPULAR LIVE STREAMS VIEW (Previously Home) -->
+        <section id="view-home" class="view-section">
+          <div class="page-header">
+            <div>
+              <h1 id="homeTitle" class="page-title" data-i18n="nav_popular">Populaire</h1>
+              <p id="homeSubtitle" class="page-subtitle" data-i18n="home_subtitle">Streams populaires sur Twitch</p>
+            </div>
+            <div class="toolbar-group">
+              <div class="filter-select-wrap">
+                <label class="filter-label" for="homeSortSelect" data-i18n="sort_label">Trier</label>
+                <select id="homeSortSelect" class="pro-select">
+                  <option value="VIEWER_COUNT" data-i18n="sort_viewers">Spectateurs (décroissant)</option>
+                  <option value="RELEVANCE" data-i18n="sort_relevance">Recommandés</option>
+                  <option value="RECENT" data-i18n="sort_recent">Récemment lancés</option>
+                </select>
+              </div>
+              <div class="filter-select-wrap">
+                <label class="filter-label" for="homeLangSelect" data-i18n="lang_label">Langue</label>
+                <select id="homeLangSelect" class="pro-select">
+                  <option value="auto" data-i18n="lang_auto">Auto (Système)</option>
+                  <option value="all" data-i18n="lang_all">Toutes les langues</option>
+                  <option value="en">English</option>
+                  <option value="fr">Français</option>
+                  <option value="de">Deutsch</option>
+                  <option value="es">Español</option>
+                  <option value="it">Italiano</option>
+                  <option value="pt">Português</option>
+                  <option value="ru">Русский</option>
+                  <option value="pl">Polski</option>
+                  <option value="tr">Türkçe</option>
+                  <option value="ar">العربية</option>
+                  <option value="id">Bahasa Indonesia</option>
+                  <option value="ja">日本語</option>
+                  <option value="ko">한국어</option>
+                  <option value="zh">中文</option>
+                </select>
+              </div>
+              <button id="btnRefreshHome" class="btn secondary"></button>
+            </div>
+          </div>
+          <div id="homeGrid" class="stream-grid"></div>
+          <div id="homeScrollSentinel" class="scroll-sentinel hidden"></div>
+        </section>
+
+        <!-- BROWSE CATEGORIES VIEW (Keeps category navigation right inside Browse tab!) -->
+        <section id="view-browse" class="view-section">
+          <div id="browseRootHeader" class="page-header">
+            <div>
+              <h1 class="page-title" data-i18n="browse_title">Parcourir les catégories</h1>
+              <p class="page-subtitle" data-i18n="browse_subtitle">Explorez les jeux et catégories en direct sur Twitch</p>
+            </div>
+            <button id="btnRefreshGames" class="btn secondary"></button>
+          </div>
+          <div id="browseCatHeader" class="page-header hidden">
+            <div class="browse-breadcrumb-wrap">
+              <button id="btnBrowseBack" class="btn secondary small"></button>
+              <img id="browseCatArt" class="browse-cat-art hidden" alt="" />
+              <div>
+                <h1 id="browseCatTitle" class="page-title">—</h1>
+                <p id="browseCatSubtitle" class="page-subtitle" data-i18n="browse_cat_sub">Parcourir › Catégorie</p>
+              </div>
+            </div>
+            <div class="toolbar-group">
+              <div class="filter-select-wrap">
+                <label class="filter-label" for="browseSortSelect" data-i18n="sort_label">Trier</label>
+                <select id="browseSortSelect" class="pro-select">
+                  <option value="VIEWER_COUNT" data-i18n="sort_viewers">Spectateurs (décroissant)</option>
+                  <option value="RELEVANCE" data-i18n="sort_relevance">Recommandés</option>
+                  <option value="RECENT" data-i18n="sort_recent">Récemment lancés</option>
+                </select>
+              </div>
+              <div class="filter-select-wrap">
+                <label class="filter-label" for="browseLangSelect" data-i18n="lang_label">Langue</label>
+                <select id="browseLangSelect" class="pro-select">
+                  <option value="auto" data-i18n="lang_auto">Auto (Système)</option>
+                  <option value="all" data-i18n="lang_all">Toutes les langues</option>
+                  <option value="en">English</option>
+                  <option value="fr">Français</option>
+                  <option value="de">Deutsch</option>
+                  <option value="es">Español</option>
+                  <option value="it">Italiano</option>
+                  <option value="pt">Português</option>
+                  <option value="ru">Русский</option>
+                  <option value="pl">Polski</option>
+                  <option value="tr">Türkçe</option>
+                  <option value="ar">العربية</option>
+                  <option value="id">Bahasa Indonesia</option>
+                  <option value="ja">日本語</option>
+                  <option value="ko">한국어</option>
+                  <option value="zh">中文</option>
+                </select>
+              </div>
+              <button id="btnRefreshCatStreams" class="btn secondary"></button>
+            </div>
+          </div>
+          <div id="gamesGrid" class="games-grid"></div>
+          <div id="gamesScrollSentinel" class="scroll-sentinel hidden"></div>
+          <div id="browseCatGrid" class="stream-grid hidden"></div>
+          <div id="browseCatScrollSentinel" class="scroll-sentinel hidden"></div>
+        </section>
+
+        <!-- FOLLOWING VIEW (En direct + Toutes les chaînes suivies en ligne & hors ligne) -->
+        <section id="view-following" class="view-section">
+          <div class="page-header compact">
+            <div>
+              <h1 class="page-title" data-i18n="following_title">Suivis</h1>
+              <p id="followingSubtitle" class="page-subtitle" data-i18n="following_subtitle">Streams en direct et chaînes suivies</p>
+            </div>
+            <button id="btnRefreshFollowingPage" class="btn secondary"></button>
+          </div>
+          <div id="followingTabs" class="search-tabs">
+            <button data-ftab="live" class="search-tab active"><span data-i18n="tab_live">En direct</span> <span id="ftCountLive" class="search-tab-count">0</span></button>
+            <button data-ftab="vods" class="search-tab"><span data-i18n="tab_vods">VOD</span> <span id="ftCountVods" class="search-tab-count hidden">0</span></button>
+            <button data-ftab="clips" class="search-tab"><span data-i18n="tab_clips">Clips</span> <span id="ftCountClips" class="search-tab-count hidden">0</span></button>
+            <button data-ftab="channels" class="search-tab"><span data-i18n="tab_channels">Chaînes</span> <span id="ftCountChannels" class="search-tab-count">0</span></button>
+            <button data-ftab="continue" class="search-tab"><span data-i18n="tab_continue">Reprendre</span> <span id="ftCountContinue" class="search-tab-count">0</span></button>
+          </div>
+          <div id="followingLiveWrap">
+            <div class="following-toolbar">
+              <select id="followingLiveSort" class="pro-select small">
+                <option value="fav_viewers" data-i18n="fsort_fav_viewers">Favoris &amp; Spectateurs ↓</option>
+                <option value="viewers_desc" data-i18n="fsort_viewers_desc">Spectateurs ↓</option>
+                <option value="viewers_asc" data-i18n="fsort_viewers_asc">Spectateurs ↑</option>
+                <option value="uptime_asc" data-i18n="fsort_uptime_asc">Récemment lancés</option>
+                <option value="uptime_desc" data-i18n="fsort_uptime_desc">En ligne le plus longtemps</option>
+                <option value="alpha" data-i18n="fsort_alpha">Alphabétique (A–Z)</option>
+                <option value="game" data-i18n="fsort_game">Par catégorie</option>
+              </select>
+            </div>
+            <div id="followingLiveGrid" class="stream-grid"></div>
+          </div>
+          <div id="followingVodsWrap" class="hidden">
+            <div class="following-toolbar">
+              <div id="followingVodStatusSeg" class="seg-group">
+                <button type="button" class="seg-btn active" data-vstat="all" data-i18n="fvod_all">Toutes</button>
+                <button type="button" class="seg-btn" data-vstat="unwatched" data-i18n="fvod_unwatched">Non vues</button>
+                <button type="button" class="seg-btn" data-vstat="in_progress" data-i18n="fvod_in_progress">En cours</button>
+                <button type="button" class="seg-btn" data-vstat="watched" data-i18n="fvod_watched">Vues</button>
+              </div>
+              <div class="following-toolbar-right">
+                <select id="followingVodType" class="pro-select small">
+                  <option value="ARCHIVE" data-i18n="tab_archive">Rediffusions</option>
+                  <option value="HIGHLIGHT" data-i18n="tab_highlights">Temps forts</option>
+                  <option value="UPLOAD" data-i18n="fvod_uploads">Uploads</option>
+                </select>
+                <select id="followingVodChannel" class="pro-select small">
+                  <option value="all" data-i18n="fvod_all_channels">Toutes les chaînes</option>
+                </select>
+                <select id="followingVodSort" class="pro-select small">
+                  <option value="newest" data-i18n="sort_newest">Plus récents</option>
+                  <option value="views" data-i18n="sort_views">Plus vus</option>
+                  <option value="longest" data-i18n="fsort_longest">Plus longues</option>
+                  <option value="shortest" data-i18n="fsort_shortest">Plus courtes</option>
+                </select>
+              </div>
+            </div>
+            <div id="followingVodsGrid" class="vods-grid"></div>
+            <div id="followingVodsSentinel" class="scroll-sentinel hidden"></div>
+          </div>
+          <div id="followingClipsWrap" class="hidden">
+            <div class="following-toolbar">
+              <select id="followingClipsPeriod" class="pro-select small">
+                <option value="LAST_DAY" data-i18n="period_day">24 heures</option>
+                <option value="LAST_WEEK" selected data-i18n="period_week">7 jours</option>
+                <option value="LAST_MONTH" data-i18n="period_month">30 jours</option>
+                <option value="ALL_TIME" data-i18n="period_all">Tout le temps</option>
+              </select>
+              <select id="followingClipsSort" class="pro-select small">
+                <option value="views" data-i18n="sort_views">Plus vus</option>
+                <option value="newest" data-i18n="sort_newest">Plus récents</option>
+                <option value="longest" data-i18n="fsort_longest">Plus longs</option>
+              </select>
+            </div>
+            <div id="followingClipsGrid" class="vods-grid"></div>
+            <div id="followingClipsSentinel" class="scroll-sentinel hidden"></div>
+          </div>
+          <div id="followingChannelsWrap" class="hidden">
+            <div class="following-toolbar">
+              <input id="followingChannelsSearch" type="text" class="cat-hide-search-input" style="max-width:240px" data-i18n-placeholder="fch_search_ph" placeholder="Filtrer une chaîne suivie…" autocomplete="off" />
+              <select id="followingChannelsSort" class="pro-select small">
+                <option value="fav_live" data-i18n="fsort_fav_live">Favoris &amp; En direct</option>
+                <option value="most_watched" data-i18n="fsort_most_watched">Les plus regardées</option>
+                <option value="alpha" data-i18n="fsort_alpha">Alphabétique (A–Z)</option>
+                <option value="live_only" data-i18n="fsort_live_only">En direct uniquement</option>
+                <option value="offline_only" data-i18n="fsort_offline_only">Hors ligne uniquement</option>
+              </select>
+            </div>
+            <div id="followingChannelsGrid" class="channels-grid"></div>
+          </div>
+          <div id="followingContinueWrap" class="hidden">
+            <div class="following-toolbar">
+              <select id="followingContinueSort" class="pro-select small">
+                <option value="recent" data-i18n="sort_newest">Plus récents</option>
+                <option value="progress_asc" data-i18n="fsort_least_watched">Moins avancés</option>
+                <option value="longest" data-i18n="fsort_longest">Plus longs</option>
+              </select>
+            </div>
+            <div id="followingContinueGrid" class="vods-grid"></div>
+          </div>
+        </section>
+
+        <!-- INDEPENDENT CHANNEL PROFILE VIEW (browse any channel without stopping active stream!) -->
+        <section id="view-channel" class="view-section">
+          <div id="chProfHeader" class="ch-prof-header"></div>
+          <div class="channel-tabs-bar" style="margin-top:16px">
+            <div class="channel-tabs-left" id="chProfTabs">
+              <button data-cptab="ABOUT" class="ch-tab active" data-i18n="tab_about">À propos</button>
+              <button data-cptab="ARCHIVE" class="ch-tab" data-i18n="tab_archive">Rediffusions</button>
+              <button data-cptab="HIGHLIGHT" class="ch-tab" data-i18n="tab_highlights">Temps forts</button>
+              <button data-cptab="CLIPS" class="ch-tab" data-i18n="tab_clips">Clips</button>
+            </div>
+            <div class="channel-tabs-right">
+              <select id="chProfVodsSort" class="pro-select small hidden">
+                <option value="TIME" data-i18n="sort_newest">Plus récents</option>
+                <option value="VIEWS" data-i18n="sort_views">Plus vus</option>
+              </select>
+              <select id="chProfClipsPeriod" class="pro-select small hidden">
+                <option value="LAST_DAY" data-i18n="period_day">24 heures</option>
+                <option value="LAST_WEEK" selected data-i18n="period_week">7 jours</option>
+                <option value="LAST_MONTH" data-i18n="period_month">30 jours</option>
+                <option value="ALL_TIME" data-i18n="period_all">Tout le temps</option>
+              </select>
+            </div>
+          </div>
+          <div id="chProfAboutPanel" class="channel-about-panel"></div>
+          <div id="chProfVodsGrid" class="vods-grid hidden"></div>
+          <div id="chProfVodsSentinel" class="scroll-sentinel hidden"></div>
+        </section>
+
+        <!-- DEDICATED SEARCH VIEW (Tout / En direct / Chaînes / Catégories / VOD) -->
+        <section id="view-search" class="view-section">
+          <div class="page-header compact">
+            <div>
+              <h1 id="searchPageTitle" class="page-title" data-i18n="search_title">Recherche</h1>
+              <p id="searchPageSubtitle" class="page-subtitle" data-i18n="search_subtitle">Chaînes en ligne et hors ligne, catégories et rediffusions</p>
+            </div>
+            <button id="btnClearSearch" class="btn secondary small" data-i18n="clear">Effacer</button>
+          </div>
+          <div id="searchTabs" class="search-tabs">
+            <button data-stab="all" class="search-tab active" data-i18n="tab_all">Tout</button>
+            <button data-stab="live" class="search-tab"><span data-i18n="tab_live">En direct</span> <span id="scCountLive" class="search-tab-count">0</span></button>
+            <button data-stab="channels" class="search-tab"><span data-i18n="tab_channels">Chaînes</span> <span id="scCountChannels" class="search-tab-count">0</span></button>
+            <button data-stab="categories" class="search-tab"><span data-i18n="tab_categories">Catégories</span> <span id="scCountCats" class="search-tab-count">0</span></button>
+            <button data-stab="videos" class="search-tab"><span data-i18n="tab_vods">VOD</span> <span id="scCountVods" class="search-tab-count">0</span></button>
+          </div>
+          <div id="searchResultsContainer"></div>
+        </section>
+
+        <!-- WATCH VIEW (Solo Player + Integrated Multi-Stream Mode + Live Chat) -->
+        <section id="view-watch" class="view-section watch-view">
+          <div id="watchLayout" class="watch-layout">
+            <div class="watch-primary">
+              <!-- Ultra-Clean Integrated Multi-Stream Bar (ONLY visible when Multi-Stream is active!) -->
+              <div id="msInlineBar" class="ms-inline-bar hidden">
+                <div class="ms-inline-left">
+                  <span class="ms-inline-title" data-i18n="nav_multistream">Multi-Stream</span>
+                  <span id="msStreamCount" class="ms-count-pill">1 flux</span>
+                  <div class="ms-layout-switcher" id="msLayoutSeg">
+                    <button data-layout="auto" class="ms-lay-btn active" data-i18n-title="ms_lay_auto" title="Grille automatique"></button>
+                    <button data-layout="focus" class="ms-lay-btn" data-i18n-title="ms_lay_focus" title="Focus (principal à gauche)"></button>
+                    <button data-layout="cinema" class="ms-lay-btn" data-i18n-title="ms_lay_cinema" title="Cinéma (principal en haut)"></button>
+                    <button data-layout="side" class="ms-lay-btn" data-i18n-title="ms_lay_side" title="Côte à côte"></button>
+                    <button data-layout="stack" class="ms-lay-btn" data-i18n-title="ms_lay_stack" title="Empilé (haut / bas)"></button>
+                  </div>
+                </div>
+                <div class="ms-inline-right">
+                  <button id="btnMsAddPicker" class="ms-top-btn primary"></button>
+                  <div class="popover-anchor">
+                    <button id="btnMsGroupsMenu" class="ms-top-btn ghost" data-i18n-title="ms_groups" title="Groupes sauvegardés"></button>
+                    <div id="msGroupsPopover" class="ms-groups-popover hidden"></div>
+                  </div>
+                  <button id="btnMsExit" class="ms-top-btn ghost" data-i18n-title="ms_exit" title="Quitter le mode Multi-Stream"></button>
+                </div>
+              </div>
+
+              <!-- Integrated Multi-Stream Stage (replaces solo video stage when active; primary reuses #mainVideo!) -->
+              <div id="msGrid" class="ms-stage layout-auto hidden"></div>
+
+              <!-- Solo Video Stage -->
+              <div id="videoStage" class="video-stage">
+                <video id="mainVideo" playsinline></video>
+                <video id="backupVideo" class="backup-video hidden" playsinline></video>
+                <div id="videoLoader" class="video-loader hidden">
+                  <img id="videoLoaderThumb" class="video-loader-thumb hidden" alt="" />
+                  <div class="video-loader-scrim"></div>
+                  <div class="video-loader-center">
+                    <div class="video-loader-ring">
+                      <img id="videoLoaderAvatar" class="video-loader-avatar hidden" alt="" />
+                    </div>
+                    <span id="videoLoaderText" class="video-loader-label" data-i18n="connecting_stream">Connexion au flux…</span>
+                  </div>
+                </div>
+                <div id="videoOfflineOverlay" class="video-offline-overlay hidden"></div>
+                <div id="audioOnlyOverlay" class="audio-only-overlay hidden"></div>
+                <div id="videoPipPlaceholder" class="video-pip-placeholder hidden"></div>
+                <div class="player-top-gradient"></div>
+                <button id="btnWatchMini" class="video-top-btn top-left" data-i18n-title="tt_mini" title="Réduire en Mini-Lecteur"></button>
+                <button id="btnStopStream" class="video-top-btn top-right danger-hover" data-i18n-title="tt_close_player" title="Fermer le lecteur"></button>
+                <div id="adblockOverlayPill" class="adblock-overlay-pill hidden"></div>
+                <div id="videoVolOsd" class="video-vol-osd hidden"></div>
+                <canvas id="videoLoupeCanvas" class="video-loupe-canvas hidden" width="184" height="184"></canvas>
+                <!-- Floating Overlay PiP Streams (1-2 draggable/resizable streams over main player, XtraPlus style!) -->
+                <div id="pipOverlayLayer" class="pip-overlay-layer"></div>
+                <div id="statsNerdsOverlay" class="nerds-overlay hidden"></div>
+                <!-- Twitch-style floating Reopen Chat arrow (ONLY visible when chat is collapsed!) -->
+                <button id="btnChatExpandFloat" class="chat-expand-float hidden" data-i18n-title="tt_show_chat" title="Afficher le chat"></button>
+
+                <!-- Twitch + Twitch-Guard Grade Player HUD -->
+                <div id="playerHud" class="player-hud">
+                  <!-- Full Live DVR / VOD Timeline + Floating Thumbnail Preview Card -->
+                  <div id="dvrBarWrap" class="dvr-bar-wrap">
+                    <div id="dvrPreviewTooltip" class="dvr-preview-tooltip hidden">
+                      <div id="dvrPreviewThumb" class="dvr-preview-thumb loading">
+                        <video id="dvrPreviewVideo" class="dvr-preview-video hidden" muted playsinline preload="auto"></video>
+                        <img id="dvrPreviewCacheImg" class="dvr-preview-cache-img hidden" alt="" />
+                      </div>
+                      <div class="dvr-preview-pill">
+                        <span id="dvrPreviewTime">00:00</span>
+                        <span id="dvrPreviewSep" class="dvr-preview-sep">·</span>
+                        <span id="dvrPreviewClock" class="dvr-preview-clock"></span>
+                      </div>
+                    </div>
+                    <div id="dvrTrack" class="dvr-track">
+                      <div id="dvrBuffer" class="dvr-buffer"></div>
+                      <div id="dvrDmcaLayer" class="dvr-dmca-layer"></div>
+                      <div id="dvrProgress" class="dvr-progress"></div>
+                      <div id="dvrThumbDot" class="dvr-thumb-dot"></div>
+                    </div>
+                  </div>
+
+                  <div class="hud-controls">
+                    <div class="hud-left">
+                      <button id="btnPlayPause" class="hud-btn" data-i18n-title="tt_play_pause" title="Lecture / Pause (Espace)"></button>
+
+                      <div class="volume-group">
+                        <button id="btnMute" class="hud-btn" data-i18n-title="tt_mute" title="Muet (M)"></button>
+                        <div class="vol-slider-wrap">
+                          <input id="volumeSlider" type="range" min="0" max="100" value="80" class="volume-slider" />
+                        </div>
+                        <span id="volumeLabel" class="hud-vol-pct">80%</span>
+                      </div>
+
+                      <button id="btnSeekBack" class="hud-btn" data-i18n-title="tt_seek_back" title="Reculer de 30s"></button>
+                      <button id="btnSeekFwd" class="hud-btn" data-i18n-title="tt_seek_fwd" title="Avancer de 30s"></button>
+
+                      <!-- Live/DVR status chip (clickable ONLY when rewound/paused behind live) + real-time timer -->
+                      <button id="btnGoLive" class="live-chip hidden" data-i18n-title="tt_go_live" title="Revenir au direct">
+                        <span class="live-dot"></span><span id="liveChipText" data-i18n="live_badge">DIRECT</span>
+                      </button>
+                      <span id="hudTimeDisplay" class="hud-time-display hidden"></span>
+                      <span id="hudDmcaPill" class="hud-dmca-pill hidden" data-i18n-title="tt_dmca_recovered" title="DMCA audio automatically recovered"></span>
+                    </div>
+
+                    <div class="hud-right">
+                      <!-- One-click return to Multi-Stream when opened in solo player from a Multi-Stream tile -->
+                      <button id="btnHudBackMulti" class="hud-pill-btn active hidden" data-i18n-title="tt_back_multi" title="Revenir au Multi-Stream"></button>
+
+                      <!-- DVR / VOD-only playback speed button with speedometer icon (0.25x..8x, auto-hidden in LIVE!) -->
+                      <div class="popover-anchor">
+                        <button id="btnHudSpeed" class="hud-pill-btn hidden" data-i18n-title="tt_speed" title="Vitesse de lecture (DVR / VOD)"></button>
+                        <div id="hudSpeedMenu" class="hud-speed-menu hidden"></div>
+                      </div>
+
+                      <!-- Real live decoded quality indicator — ALWAYS on the left of HUD action buttons (click toggles Video Stats!) -->
+                      <button id="btnHudQuality" class="hud-quality-btn" data-i18n-title="tt_quality" title="Qualité actuelle (cliquer pour afficher/fermer les statistiques vidéo)">Auto</button>
+
+                      <!-- Twitch-style Clip icon button (clean icon-only, hideable in Player HUD settings) -->
+                      <button id="btnHudClip" class="hud-btn" data-i18n-title="tt_clip" title="Créer un clip Twitch"></button>
+
+                      <!-- Single Clean Player Settings Gear (Quality, Audio Norm, Speed, Zoom, Adblock, Stats) -->
+                      <div class="popover-anchor">
+                        <button id="btnPlayerSettings" class="hud-btn" data-i18n-title="tt_player_settings" title="Réglages du lecteur"></button>
+                        <div id="playerSettingsMenu" class="player-settings-popover hidden"></div>
+                      </div>
+
+                      <button id="btnScreenshot" class="hud-btn" data-i18n-title="tt_screenshot" title="Capture d'écran PNG"></button>
+                      <button id="btnPip" class="hud-btn" data-i18n-title="tt_pip" title="Picture-in-Picture"></button>
+                      <button id="btnTheatre" class="hud-btn" data-i18n-title="tt_theatre" title="Mode Théâtre (Alt+T)"></button>
+                      <button id="btnFullscreen" class="hud-btn" data-i18n-title="tt_fullscreen" title="Plein écran (F)"></button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Pro Twitch-Grade Channel Bar with Unified Continuous Action Group -->
+              <div id="watchChannelBar" class="channel-bar">
+                <div class="channel-bar-left">
+                  <div class="channel-avatar-wrap">
+                    <img id="watchAvatar" class="channel-avatar" alt="" />
+                    <span id="watchAvatarLive" class="avatar-live-tag">LIVE</span>
+                  </div>
+                  <div class="channel-meta">
+                    <div class="channel-name-row">
+                      <span id="watchStreamerName" class="channel-name">—</span>
+                      <span id="watchCollabInline" class="ch-collab-inline hidden"></span>
+                      <button id="btnWatchFollow" class="ch-icon-btn" data-i18n-title="tt_follow" title="Follow channel"></button>
+                      <button id="btnWatchBell" class="ch-icon-btn" data-i18n-title="tt_bell_off" title="Enable live notifications"></button>
+                      <button id="btnWatchFavorite" class="ch-icon-btn" data-i18n-title="tt_fav_pin" title="Pin as favorite"></button>
+                    </div>
+                    <div id="watchTitle" class="channel-title">—</div>
+                    <div class="channel-sub-links">
+                      <span id="watchTogetherTag" class="ch-together-badge hidden"></span>
+                      <button id="watchCategoryBtn" class="channel-category-link"></button>
+                    </div>
+                  </div>
+                </div>
+                <div id="watchCollabPopover" class="ch-collab-popover hidden"></div>
+                <div class="channel-bar-right">
+                  <div class="channel-action-group">
+                    <button id="btnWatchAdblock" class="cag-btn" data-i18n-title="ab_pop_title" title="Ad Blocker & Proxies"></button>
+                    <button id="btnWatchMulti" class="cag-btn"></button>
+                    <button id="btnWatchPipOverlay" class="cag-btn" data-i18n-title="tt_pip_overlay" title="Add floating PiP stream over player (max 2)"></button>
+                  </div>
+                  <div id="watchAdblockPopover" class="ab-popover hidden"></div>
+                  <div class="channel-live-metrics">
+                    <span id="watchViewers" class="meta-badge"></span>
+                    <span id="watchUptime" class="meta-badge muted"></span>
+                  </div>
+                  <div id="watchViewersPopover" class="ch-collab-popover hidden"></div>
+                </div>
+              </div>
+
+              <!-- Twitch-Style Always-Integrated Channel Tabs (À propos first, then Rediffusions / Temps forts / Clips — ZERO scroll jump!) -->
+              <div id="channelLowerSection" class="channel-lower-section">
+                <div class="channel-tabs-bar">
+                  <div class="channel-tabs-left" id="channelLowerTabs">
+                    <button data-ctab="ABOUT" class="ch-tab active" data-i18n="tab_about">À propos</button>
+                    <button data-ctab="ARCHIVE" class="ch-tab" data-i18n="tab_archive">Rediffusions</button>
+                    <button data-ctab="HIGHLIGHT" class="ch-tab" data-i18n="tab_highlights">Temps forts</button>
+                    <button data-ctab="CLIPS" class="ch-tab" data-i18n="tab_clips">Clips</button>
+                  </div>
+                  <div class="channel-tabs-right">
+                    <select id="vodsSortSelect" class="pro-select small hidden">
+                      <option value="TIME" data-i18n="sort_newest">Plus récents</option>
+                      <option value="VIEWS" data-i18n="sort_views">Plus vus</option>
+                    </select>
+                    <select id="clipsPeriodSelect" class="pro-select small hidden">
+                      <option value="LAST_DAY" data-i18n="period_day">24 heures</option>
+                      <option value="LAST_WEEK" selected data-i18n="period_week">7 jours</option>
+                      <option value="LAST_MONTH" data-i18n="period_month">30 jours</option>
+                      <option value="ALL_TIME" data-i18n="period_all">Tout le temps</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="channelAboutPanel" class="channel-about-panel"></div>
+                <div id="channelVodsGrid" class="vods-grid hidden"></div>
+                <div id="channelVodsSentinel" class="scroll-sentinel hidden"></div>
+              </div>
+            </div>
+
+            <!-- Live Chat Panel (Twitch-accurate layout: Pinned, Polls/Predictions, Real Badges, Roomstate, Slow-mode bar, Points & Bits footer!) -->
+            <aside id="chatPanel" class="chat-panel">
+              <div class="chat-header">
+                <button id="btnChatCollapse" class="icon-btn small" data-i18n-title="tt_hide_chat" title="Masquer le chat"></button>
+                <div class="chat-header-center">
+                  <span id="chatStatusDot" class="status-dot"></span>
+                  <span id="chatHeaderTitle" class="chat-title" data-i18n="chat_title">Chat du stream</span>
+                </div>
+                <div class="chat-header-actions">
+                  <button id="btnChatSideSwap" class="icon-btn small" data-i18n-title="tt_swap_chat" title="Inverser côté gauche / droite"></button>
+                </div>
+              </div>
+
+              <!-- Quick Chat Channel Switcher Pills (visible whenever PiP overlays or Multi-Stream are active!) -->
+              <div id="chatSourceSwitcher" class="chat-source-switcher hidden"></div>
+
+              <!-- Twitch Shared Chat Banner (visible during active Shared Chat sessions!) -->
+              <div id="chatSharedBanner" class="chat-shared-banner hidden"></div>
+
+              <!-- Outgoing Twitch Raid Countdown Banner -->
+              <div id="chatRaidBanner" class="chat-raid-banner hidden"></div>
+
+              <!-- Pinned Chat Message Banner (collapsible/hideable) -->
+              <div id="chatPinnedBar" class="chat-pinned-bar hidden"></div>
+
+              <!-- Active Hype Train / Treasure Train Banner (collapsible/hideable) -->
+              <div id="chatHypeTrainBar" class="chat-hype-bar hidden"></div>
+
+              <!-- Active Poll / Prediction Banner (collapsible) -->
+              <div id="chatEventsBar" class="chat-events-bar hidden"></div>
+
+              <!-- In-Place Chat Settings Drawer -->
+              <div id="chatSettingsDrawer" class="chat-settings-drawer hidden"></div>
+
+              <!-- Thread Conversation Drawer (opens when clicking a reply line) -->
+              <div id="chatThreadDrawer" class="chat-thread-drawer hidden"></div>
+
+              <!-- Twitch Viewer Card Popover (opens when clicking any username in chat!) -->
+              <div id="viewerCardPopover" class="viewer-card hidden"></div>
+
+              <!-- Floating Reply Parent Tooltip -->
+              <div id="chatReplyTooltip" class="chat-reply-tooltip hidden"></div>
+
+              <div id="chatMessages" class="chat-messages"></div>
+
+              <button id="btnChatResumeScroll" class="chat-scroll-pill hidden" data-i18n="chat_resume">
+                Reprendre le défilement
+              </button>
+
+              <!-- Channel Points Store Popover (Twitch-style Rewards Grid!) -->
+              <div id="channelPointsPopover" class="cp-store-popover hidden"></div>
+
+              <!-- Chat-Footer Drops Popover (Twitch-style Watch Drops right above chat footer!) -->
+              <div id="chatDropsPopover" class="cp-store-popover chat-drops-popover hidden"></div>
+
+              <!-- Active Reply Banner -->
+              <div id="chatReplyBanner" class="chat-reply-banner hidden">
+                <span id="chatReplyBannerText" class="chat-reply-banner-text"></span>
+                <button type="button" id="btnCancelReply" class="icon-btn small"></button>
+              </div>
+
+              <!-- Discrete Code TV Hint (ONLY shown when logged in via Web without Code TV) -->
+              <div id="chatCodeTvHint" class="chat-codetv-hint hidden"></div>
+
+              <!-- Twitch-Accurate Chat Composer + Attached Mode Banner / Warning Card + Bits & Channel Points Footer -->
+              <form id="chatForm" class="chat-composer">
+                <div id="chatRestrictionCard" class="chat-restriction-card hidden"></div>
+                <div class="chat-input-stack">
+                  <!-- BetterTTV-Style Continuous Emote & Emoji Picker -->
+                  <div id="emotePicker" class="emote-picker hidden">
+                    <div class="ep-top-bar">
+                      <div class="ep-brand-mark" id="epBrandMark" title="Émotes & Emojis"></div>
+                      <div class="ep-search-box">
+                        <span class="ep-search-ico" id="epSearchIcon"></span>
+                        <input id="emoteSearchInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat_emote_search" placeholder="Rechercher une émote ou un emoji…" />
+                        <button type="button" id="btnClearEmoteSearch" class="ep-search-clear hidden" title="Effacer">×</button>
+                      </div>
+                      <button type="button" id="btnCloseEmotePicker" class="icon-btn small ep-close-btn" title="Fermer">×</button>
+                    </div>
+                    <div class="ep-body">
+                      <div id="epSidebar" class="ep-sidebar" role="tablist"></div>
+                      <div class="ep-main">
+                        <div id="emotePickerGrid" class="emote-picker-grid"></div>
+                        <div id="emotePickerFooter" class="ep-footer">
+                          <div class="ep-footer-hint">Survole une émote · Tape <code>:nom</code> ou <code>Tab</code> dans le chat</div>
+                        </div>
+                      </div>
+                    </div>
+                    <div id="epFavTip" class="ep-tip-bar">
+                      <span class="ep-tip-text">💡 Appuyez sur <kbd>Alt</kbd> + Clic sur les émotes pour les ajouter aux favoris</span>
+                      <button type="button" id="btnDismissEpTip" class="ep-tip-close" title="Masquer">×</button>
+                    </div>
+                  </div>
+                  <div id="chatAutocomplete" class="chat-ac-popup hidden" role="listbox"></div>
+                  <div id="chatRoomStateBar" class="chat-roomstate-bar hidden"></div>
+                  <div class="chat-input-box">
+                    <div id="chatSlowProgress" class="chat-slow-progress hidden"></div>
+                    <div id="chatInput" class="chat-rich-input is-empty" contenteditable="true" role="textbox" aria-multiline="false" spellcheck="true" data-i18n-placeholder="chat_input" placeholder="Envoyer un message"></div>
+                    <button type="button" id="btnEmotePicker" class="chat-in-btn" data-i18n-title="tt_emotes" title="Emotes"></button>
+                  </div>
+                </div>
+                <div class="chat-footer-bar">
+                  <div class="chat-footer-left">
+                    <div class="cp-btn-anchor">
+                      <span id="cpGainFloat" class="cp-gain-float hidden"></span>
+                      <button type="button" id="btnChannelPoints" class="chat-currency-btn cp-btn" data-i18n-title="tt_channel_points" title="Points de chaîne — Cliquer pour ouvrir les récompenses">
+                        <span id="chatCpIcon"></span><span id="chatCpBalance">—</span>
+                      </button>
+                    </div>
+                    <button type="button" id="btnClaimCpBonus" class="cp-bonus-btn hidden" data-i18n-title="tt_bonus_chest" title="Réclamer le coffre bonus (+50 points)"></button>
+                    <button type="button" id="watchDropsBadge" class="chat-currency-btn chat-drops-btn hidden" data-i18n-title="tt_drops_active" title="Drops Twitch actifs"></button>
+                  </div>
+                  <div class="chat-footer-right">
+                    <button type="button" id="btnChatQuickSettings" class="icon-btn small" data-i18n-title="tt_chat_settings" title="Paramètres du chat"></button>
+                    <button type="submit" id="btnSendChat" class="chat-submit-btn" data-i18n="chat_send">Chat</button>
+                  </div>
+                </div>
+              </form>
+            </aside>
+          </div>
+        </section>
+
+        <!-- PRO TWITCH-GUARD STATS DASHBOARD (2-Column Shell, ZERO Emojis!) -->
+        <section id="view-stats" class="view-section stats-view">
+          <div class="stats-shell">
+            <aside class="stats-rail">
+              <div class="stats-rail-group-label" data-i18n="stats_rail">STATISTIQUES</div>
+              <nav id="statsNavGeneral" class="stats-rail-nav"></nav>
+            </aside>
+            <div class="stats-main">
+              <div class="stats-topbar">
+                <div>
+                  <h1 id="statsPageTitle" class="stats-page-title" data-i18n="stats_overview_title">VUE D'ENSEMBLE</h1>
+                  <p id="statsPageSub" class="stats-page-sub" data-i18n="stats_overview_sub">Votre activité Twitch et état des moteurs en un coup d'œil</p>
+                </div>
+                <div class="stats-topbar-actions">
+                  <div id="statsPeriodSeg" class="segmented stats-period-seg">
+                    <button type="button" data-period="today" class="seg-btn" data-i18n="st_period_today">Aujourd'hui</button>
+                    <button type="button" data-period="7d" class="seg-btn" data-i18n="st_period_7d">7 jours</button>
+                    <button type="button" data-period="30d" class="seg-btn" data-i18n="st_period_30d">30 jours</button>
+                    <button type="button" data-period="all" class="seg-btn active" data-i18n="st_period_all">Tout</button>
+                  </div>
+                  <button id="btnRefreshStats" class="icon-btn" data-i18n-title="tt_refresh_stats" title="Rafraîchir les statistiques"></button>
+                  <button id="btnResetStatsTop" class="icon-btn danger-hover" data-i18n-title="tt_reset_stats" title="Réinitialiser toutes les statistiques"></button>
+                </div>
+              </div>
+              <div id="statsContent" class="stats-content"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- DIAGNOSTIC LOGS VIEW (ON/OFF toggleable in Settings → Système) -->
+        <section id="view-logs" class="view-section logs-view">
+          <div class="logs-shell">
+            <div class="logs-header">
+              <div>
+                <div class="logs-title-row">
+                  <h1 class="page-title" data-i18n="logs_title">Logs de diagnostic</h1>
+                  <span id="diagCountPill" class="ms-count-pill">0</span>
+                </div>
+                <p class="page-subtitle" data-i18n="logs_subtitle">Flux unifié Proxy Rust + Lecteur (Adblock, Swap, HLS, DVR, VOD, Aperçus) · tokens automatiquement masqués</p>
+              </div>
+              <div class="logs-actions">
+                <button id="btnDiagMark" class="btn secondary small" data-i18n-title="tt_diag_mark" title="Insert timestamped marker"></button>
+                <button id="btnDiagCopy" class="btn primary small" data-i18n-title="tt_diag_copy" title="Copy filtered logs"></button>
+                <button id="btnDiagExport" class="btn secondary small" data-i18n-title="tt_diag_export" title="Download .log file"></button>
+                <button id="btnDiagClear" class="btn secondary small" data-i18n-title="tt_diag_clear" title="Clear log buffer"></button>
+              </div>
+            </div>
+
+            <div class="logs-toolbar">
+              <div class="logs-filters" id="diagCatFilters">
+                <button class="seg-btn active" data-cat="ALL" data-i18n="logs_all">Tous</button>
+                <button class="seg-btn" data-cat="ADBLOCK">Adblock</button>
+                <button class="seg-btn" data-cat="SWAP">Swap</button>
+                <button class="seg-btn" data-cat="HLS">HLS</button>
+                <button class="seg-btn" data-cat="DVR">DVR</button>
+                <button class="seg-btn" data-cat="VOD">VOD</button>
+                <button class="seg-btn" data-cat="PREVIEW" data-i18n="logs_previews">Aperçus</button>
+                <button class="seg-btn" data-cat="POINTS">Points/Drops</button>
+                <button class="seg-btn" data-cat="NET" data-i18n="logs_network">Réseau</button>
+                <button class="seg-btn" data-cat="ERR" data-i18n="logs_errors">Erreurs</button>
+              </div>
+              <div class="logs-toolbar-right">
+                <input id="diagSearchInput" class="logs-search" type="text" data-i18n-placeholder="logs_filter_ph" placeholder="Filtrer (chaîne, erreur, 403, seq…)" />
+                <label class="logs-autoscroll-lbl">
+                  <input id="diagAutoScroll" type="checkbox" checked />
+                  <span data-i18n="logs_autoscroll">Auto-scroll</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="diagLogList" class="logs-terminal"></div>
+          </div>
+        </section>
+
+        <!-- SETTINGS VIEW -->
+        <section id="view-settings" class="view-section">
+          <div class="settings-shell">
+            <aside class="settings-nav" id="settingsNav"></aside>
+            <div id="settingsPane" class="settings-pane"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Floating Persistent Cinema Mini-Player Dock (100% Edge-to-Edge Video + Hover Glass Controls + Double-Click Expand!) -->
+    <div id="miniPlayerDock" class="mini-player-dock hidden">
+      <div id="miniResizeHandle" class="mini-resize-handle" data-i18n-title="tt_mini_resize" title="Redimensionner le mini-lecteur"></div>
+      <div id="miniPlayerSlot" class="mini-player-slot" data-i18n-title="mini_dblclick_expand" title="Double-click video or click title to expand">
+        <div id="miniVolOsd" class="mini-vol-osd hidden"></div>
+        <div id="miniIdleBadge" class="mini-idle-badge">
+          <span id="miniIdleDot" class="live-dot"></span>
+          <span id="miniIdleName">—</span>
+        </div>
+        <div class="mini-overlay-top">
+          <button type="button" id="btnMiniTitleExpand" class="mini-ident-btn" data-i18n-title="tt_mini_expand" title="Agrandir le lecteur">
+            <img id="miniAvatarImg" class="mini-avatar-img hidden" alt="" />
+            <div class="mini-ident-txt">
+              <span id="miniPlayerTitle" class="mini-player-title">—</span>
+              <span id="miniPlayerSub" class="mini-player-sub"></span>
+            </div>
+          </button>
+          <div class="mini-player-actions">
+            <span id="miniAudioBars" class="mini-audio-bars hidden" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+            <button type="button" id="btnMiniAudioPlay" class="mini-ico-btn mini-audio-play-btn hidden" data-i18n-title="tt_play_pause" title="Lecture / Pause"></button>
+            <button type="button" id="btnMiniExtPip" class="mini-ico-btn" data-i18n-title="mini_ext_pip" title="Ouvrir en fenêtre PiP externe"></button>
+            <button type="button" id="btnMiniExpand" class="mini-ico-btn" data-i18n-title="tt_mini_expand" title="Agrandir le lecteur"></button>
+            <button type="button" id="btnMiniClose" class="mini-ico-btn danger" data-i18n-title="tt_close_player" title="Fermer le lecteur"></button>
+          </div>
+        </div>
+        <button type="button" id="btnMiniPlayPause" class="mini-center-play-btn" data-i18n-title="tt_play_pause" title="Lecture / Pause"></button>
+        <div class="mini-player-footer">
+          <span id="miniPlayerMeta" class="mini-player-meta"></span>
+          <div class="mini-player-vol">
+            <button type="button" id="btnMiniMute" class="mini-ico-btn" data-i18n-title="tt_mini_mute" title="Muet / Rétablir le son"></button>
+            <input id="miniVolumeSlider" class="mini-vol-slider" type="range" min="0" max="100" value="80" data-i18n-title="tt_mini_vol" title="Volume du mini-lecteur" />
+          </div>
+        </div>
+        <div id="miniVodProgressWrap" class="mini-vod-progress hidden"><div id="miniVodProgressFill" class="mini-vod-progress-fill"></div></div>
+      </div>
+    </div>
+
+    <!-- Visual Multi-Stream & Superposer Stream Picker Modal -->
+    <div id="msPickerModal" class="modal-backdrop hidden">
+      <div class="modal-card ms-picker-modal-card">
+        <div class="modal-header ms-picker-head">
+          <div class="ms-picker-head-l">
+            <span id="msPickerHeadIco" class="ms-picker-head-ico"></span>
+            <div class="ms-picker-head-txt">
+              <div class="ms-picker-title-row">
+                <h3 id="msPickerTitle" data-i18n="ms_picker_title">Multi-Stream</h3>
+                <span id="msPickerSlotsPill" class="ms-picker-slots-pill">1/6</span>
+              </div>
+              <div id="msPickerSubtitle" class="ms-picker-sub"></div>
+            </div>
+          </div>
+          <button id="btnCloseMsPicker" class="icon-btn small"></button>
+        </div>
+        <div class="modal-body ms-picker-body">
+          <div class="ms-picker-bar">
+            <div class="segmented" id="msPickerTabs">
+              <button type="button" data-ptab="together" class="seg-btn hidden" id="msPickerTabTogether">Ensemble</button>
+              <button type="button" data-ptab="followed" class="seg-btn active" data-i18n="nav_following">Suivis</button>
+              <button type="button" data-ptab="recommended" class="seg-btn" data-i18n="sort_relevance">Recommandés</button>
+              <button type="button" data-ptab="browse" class="seg-btn" data-i18n="nav_browse">Parcourir</button>
+              <button type="button" data-ptab="groups" class="seg-btn" data-i18n="ms_groups">Groupes</button>
+            </div>
+            <form id="msPickerSearchForm" class="ms-picker-search-wrap">
+              <span id="msPickerSearchIco" class="ms-picker-search-ico"></span>
+              <input id="msPickerSearchInput" type="text" data-i18n-placeholder="ms_picker_search" placeholder="Filtrer ou rechercher un live…" autocomplete="off" />
+              <button type="button" id="btnMsPickerSearchClear" class="ms-picker-search-clear hidden" aria-label="Effacer">×</button>
+            </form>
+          </div>
+          <div id="msPickerContextBar" class="ms-picker-context-bar hidden"></div>
+          <div id="msPickerList" class="picker-grid"></div>
+        </div>
+        <div id="msPickerFooter" class="modal-footer hidden">
+          <span id="msPickerSelCount" class="ms-picker-sel-count">0</span>
+          <div class="toolbar-group">
+            <button type="button" id="btnMsPickerClear" class="btn secondary small" data-i18n="ms_clear_sel">Tout décocher</button>
+            <button type="button" id="btnMsPickerConfirm" class="btn primary small" data-i18n="ms_confirm_sel">Ajouter la sélection</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Customize Home Dashboard Modal (XtraPlus TvHomeRows parity) -->
+    <div id="homeCustomizeModal" class="modal-backdrop hidden">
+      <div class="modal-card" style="max-width:640px;max-height:84vh">
+        <div class="modal-header ms-picker-head">
+          <div class="ms-picker-head-l">
+            <span id="homeCustHeadIco" class="ms-picker-head-ico"></span>
+            <div class="ms-picker-head-txt">
+              <h3 data-i18n="dash_customize">Personnaliser l’accueil</h3>
+              <div class="ms-picker-sub" data-i18n="dash_customize_sub">Activez, masquez, réordonnez les sections ou épinglez vos catégories et langues préférées.</div>
+            </div>
+          </div>
+          <button id="btnCloseHomeCustomize" class="icon-btn small"></button>
+        </div>
+        <div id="homeCustomizeBody" class="modal-body" style="overflow-y:auto;gap:12px"></div>
+      </div>
+    </div>
+
+    <!-- Floating Sidebar Live Hover Preview Card -->
+    <div id="sidebarHoverPreview" class="sidebar-hover-preview hidden"></div>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

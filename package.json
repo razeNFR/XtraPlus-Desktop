@@ -1,0 +1,82 @@
+{
+  "name": "xtraplus-desktop-electron",
+  "productName": "XtraPlus Desktop",
+  "version": "0.2.0",
+  "description": "XtraPlus Desktop — Electron + Rust Twitch client with native HEVC/AV1 support",
+  "main": "electron/main.js",
+  "author": "razeNFR",
+  "license": "AGPL-3.0-or-later",
+  "homepage": "https://github.com/razeNFR/XtraPlus-Desktop#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/razeNFR/XtraPlus-Desktop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/razeNFR/XtraPlus-Desktop/issues"
+  },
+  "scripts": {
+    "start": "electron .",
+    "build:backend": "node scripts/build-backend.js",
+    "pack": "electron-builder --win dir",
+    "dist": "electron-builder --win nsis portable",
+    "dist:installer": "electron-builder --win nsis --config.directories.output=dist-installer"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.xtraplus.desktop.electron",
+    "productName": "XtraPlus-Desktop",
+    "compression": "maximum",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**/*",
+      "ui/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "target/release/xtra-backend.exe",
+        "to": "bin/xtra-backend.exe"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "electron/icons/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": false,
+      "createStartMenuShortcut": false,
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "shortcutName": "XtraPlus-Desktop",
+      "uninstallDisplayName": "XtraPlus-Desktop",
+      "artifactName": "XtraPlus-Desktop-Setup-${version}.${ext}",
+      "installerIcon": "electron/icons/icon.ico",
+      "uninstallerIcon": "electron/icons/icon.ico",
+      "installerSidebar": "build/installerSidebar.bmp",
+      "uninstallerSidebar": "build/installerSidebar.bmp",
+      "installerHeader": "build/installerHeader.bmp",
+      "include": "build/installer.nsh",
+      "installerLanguages": [
+        "fr_FR",
+        "en_US"
+      ],
+      "language": "1036",
+      "displayLanguageSelector": false
+    }
+  }
+}
