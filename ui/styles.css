@@ -10390,3 +10390,167 @@ html[data-theme="light"] .telem-spark-wrap {
   object-fit: cover;
   pointer-events: none;
 }
+
+/* ==================== GITHUB RELEASES AUTO-UPDATER ==================== */
+.topbar-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: rgba(var(--accent-rgb), 0.16);
+  border: 1px solid rgba(var(--accent-rgb), 0.48);
+  color: var(--accent-light);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+.topbar-update-pill:hover {
+  background: rgba(var(--accent-rgb), 0.28);
+  border-color: rgba(var(--accent-rgb), 0.72);
+  transform: translateY(-1px);
+}
+.topbar-update-pill > span:first-child {
+  display: inline-flex;
+  align-items: center;
+}
+.about-btn-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 9px;
+  background: rgba(var(--accent-rgb), 0.18);
+  border: 1px solid rgba(var(--accent-rgb), 0.5);
+  color: var(--accent-light);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+.about-btn-update:hover {
+  background: rgba(var(--accent-rgb), 0.28);
+  border-color: rgba(var(--accent-rgb), 0.72);
+  transform: translateY(-1px);
+}
+.about-btn-update.is-busy {
+  opacity: 0.75;
+  pointer-events: none;
+}
+.about-btn-update.is-busy svg {
+  animation: xtra-refresh-spin 0.75s linear infinite;
+}
+
+.app-update-modal-card {
+  max-width: 560px;
+  width: calc(100vw - 32px);
+  max-height: 82vh;
+}
+.upd-ver-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(var(--accent-rgb), 0.18);
+  border: 1px solid rgba(var(--accent-rgb), 0.42);
+  color: var(--accent-light);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.app-update-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding-top: 12px;
+}
+.upd-notes-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 13px 15px;
+  max-height: 290px;
+  overflow-y: auto;
+  font-size: 12.8px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+.upd-notes-box h4 {
+  margin: 10px 0 5px;
+  font-size: 13px;
+  font-weight: 750;
+  color: var(--text);
+}
+.upd-notes-box h4:first-child {
+  margin-top: 0;
+}
+.upd-notes-box ul {
+  margin: 4px 0 8px 18px;
+  padding: 0;
+}
+.upd-notes-box li {
+  margin-bottom: 4px;
+}
+.upd-notes-box p {
+  margin: 4px 0 8px;
+}
+.upd-notes-box code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+.upd-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.upd-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.upd-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.upd-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-light));
+  transition: width 0.14s ease-out;
+}
+.upd-error-box {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  color: #fca5a5;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.app-update-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}

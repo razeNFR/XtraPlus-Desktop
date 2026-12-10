@@ -26,7 +26,7 @@ static STORE: OnceLock<DiagStore> = OnceLock::new();
 
 fn store() -> &'static DiagStore {
     STORE.get_or_init(|| DiagStore {
-        enabled: AtomicBool::new(true),
+        enabled: AtomicBool::new(false),
         next_id: AtomicU64::new(1),
         entries: RwLock::new(VecDeque::with_capacity(512)),
     })

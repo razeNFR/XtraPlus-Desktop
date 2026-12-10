@@ -164,6 +164,10 @@
 !endif
 
 !macro customUnInstall
+  ; Ensure any lingering Rust sidecar process is stopped before removing/replacing files
+  nsExec::Exec 'taskkill /F /IM xtra-backend.exe'
+  Pop $0
+
   ${ifNot} ${isKeepShortcuts}
     ${if} ${FileExists} "$oldDesktopLink"
       WinShell::UninstShortcut "$oldDesktopLink"

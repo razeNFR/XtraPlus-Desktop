@@ -31,6 +31,10 @@
       </div>
 
       <div class="topbar-right">
+        <button id="btnTopUpdate" class="topbar-update-pill hidden" type="button" data-i18n-title="upd_available_title" title="Mise à jour disponible">
+          <span id="topUpdateIcon"></span>
+          <span id="topUpdateLabel">v0.2.1</span>
+        </button>
         <div class="popover-anchor">
           <button id="btnTopDrops" class="icon-btn topbar-badge-btn" data-i18n-title="tt_drops" title="Drops & Récompenses">
             <span id="topDropsIcon"></span>
@@ -866,6 +870,48 @@
           <button id="btnCloseHomeCustomize" class="icon-btn small"></button>
         </div>
         <div id="homeCustomizeBody" class="modal-body" style="overflow-y:auto;gap:12px"></div>
+      </div>
+    </div>
+
+    <!-- GitHub Releases Auto-Update Modal -->
+    <div id="appUpdateModal" class="modal-backdrop hidden">
+      <div class="modal-card app-update-modal-card">
+        <div class="modal-header ms-picker-head">
+          <div class="ms-picker-head-l">
+            <span id="appUpdateHeadIco" class="ms-picker-head-ico"></span>
+            <div class="ms-picker-head-txt">
+              <div class="ms-picker-title-row">
+                <h3 id="appUpdateTitle" data-i18n="upd_modal_title">Mise à jour disponible</h3>
+                <span id="appUpdateVerBadge" class="upd-ver-pill"></span>
+              </div>
+              <div id="appUpdateSubtitle" class="ms-picker-sub"></div>
+            </div>
+          </div>
+          <button id="btnCloseAppUpdate" class="icon-btn small" type="button"></button>
+        </div>
+        <div class="modal-body app-update-body">
+          <div id="appUpdateNotes" class="upd-notes-box"></div>
+          <div id="appUpdateProgressWrap" class="upd-progress-wrap hidden">
+            <div class="upd-progress-head">
+              <span id="appUpdateProgressPhase"></span>
+              <span id="appUpdateProgressMeta"></span>
+            </div>
+            <div class="upd-progress-track">
+              <div id="appUpdateProgressFill" class="upd-progress-fill" style="width:0%"></div>
+            </div>
+          </div>
+          <div id="appUpdateError" class="upd-error-box hidden"></div>
+        </div>
+        <div class="modal-footer app-update-footer">
+          <div class="toolbar-group">
+            <button type="button" id="btnAppUpdateSkip" class="btn secondary small" data-i18n="upd_skip">Ignorer cette version</button>
+            <button type="button" id="btnAppUpdateGithub" class="btn secondary small"></button>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" id="btnAppUpdateLater" class="btn secondary small" data-i18n="upd_later">Plus tard</button>
+            <button type="button" id="btnAppUpdateNow" class="btn primary small"></button>
+          </div>
+        </div>
       </div>
     </div>
 

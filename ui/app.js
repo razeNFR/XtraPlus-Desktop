@@ -12,7 +12,7 @@ const state = {
   localFollows: [],
   isPortable: false,
   dataDir: '',
-  version: '0.2.0',
+  version: '0.2.1',
 
   view: 'home',
   langFilter: 'auto',
@@ -269,10 +269,14 @@ const state = {
   diagAutoScroll: true,
   lastAdInBreak: false,
   lastSwapNeedsBackup: false,
+  updateInfo: null,
+  updateChecking: false,
+  updateDownloading: false,
+  updatePromptedVer: '',
 };
 
 function diagLog(cat, msg, level = 'INFO') {
-  if (state.config?.ui?.debug_logs_enabled === false && level !== 'MARK') return;
+  if (!state.config?.ui?.debug_logs_enabled && level !== 'MARK') return;
   try {
     invoke('diag_push_log', { level, cat, msg: String(msg || '') }).catch(() => {});
   } catch (_) {}
@@ -624,6 +628,12 @@ async function init() {
     diagLog('APP', `Unhandled Promise: ${ev.reason}`, 'ERROR');
   });
   startPerfFrameMonitor();
+
+  if (state.config?.ui?.auto_check_updates !== false) {
+    setTimeout(() => {
+      checkForAppUpdates({ manual: false }).catch(() => {});
+    }, 5000);
+  }
 }
 
 function startPerfFrameMonitor() {
@@ -679,6 +689,9 @@ function startPerfFrameMonitor() {
 function mountStaticIcons() {
   $('btnToggleSidebar').innerHTML = Icons.menu(17);
   $('searchIconSlot').innerHTML = Icons.search(15);
+  if ($('topUpdateIcon')) $('topUpdateIcon').innerHTML = Icons.download(13);
+  if ($('appUpdateHeadIco')) $('appUpdateHeadIco').innerHTML = Icons.download(18);
+  if ($('btnCloseAppUpdate')) $('btnCloseAppUpdate').innerHTML = Icons.x(15);
   if ($('topDropsIcon')) $('topDropsIcon').innerHTML = Icons.gift(17);
   if ($('topWhispersIcon')) $('topWhispersIcon').innerHTML = Icons.chat(17);
   $('btnRefreshFollows').innerHTML = Icons.refresh(13);
@@ -843,7 +856,7 @@ function renderMainNav() {
     { id: 'stats', label: t('nav_stats'), icon: Icons.chart(16) },
     { id: 'settings', label: t('nav_settings'), icon: Icons.settings(16) },
   ];
-  if (state.config?.ui?.debug_logs_enabled !== false) {
+  if (state.config?.ui?.debug_logs_enabled) {
     items.splice(5, 0, { id: 'logs', label: t('nav_logs'), icon: Icons.terminal(16) });
   }
   if (state.activeStream) {
@@ -15282,12 +15295,14 @@ function renderSettingsPane() {
       };
     });
   } else if (state.settingsCat === 'system') {
-    const diagOn = state.config.ui.debug_logs_enabled !== false;
+    const diagOn = Boolean(state.config.ui.debug_logs_enabled);
+    const autoUpdOn = state.config.ui.auto_check_updates !== false;
     pane.innerHTML = `
       ${settingsHero(Icons.hardDrive(20), escapeHtml(t('set_sys_hero_title')), escapeHtml(t('set_sys_hero_sub')))}
 
       <div class="settings-group">
         ${settingsGroupHead(Icons.terminal(14), escapeHtml(t('set_sys_sec_diag')))}
+        ${settingRow(Icons.download(15), 'tone-accent', escapeHtml(t('set_sys_auto_update')), escapeHtml(t('set_sys_auto_update_desc')), `<button id="toggleAutoUpdate" class="switch ${autoUpdOn ? 'on' : ''}"></button>`)}
         ${settingRow(Icons.terminal(15), 'tone-accent', escapeHtml(t('set_sys_logs')), escapeHtml(t('set_sys_logs_desc')), `<button id="toggleDebugLogs" class="switch ${diagOn ? 'on' : ''}"></button>`)}
         ${settingRow(Icons.hardDrive(15), 'tone-purple', escapeHtml(t('set_sys_storage')), escapeHtml(state.isPortable ? t('set_sys_portable') : t('set_sys_installed')), `<span style="font-size:12px;color:var(--muted)">${escapeHtml(state.dataDir)}</span>`)}
         ${settingRow(Icons.server(15), 'tone-green', escapeHtml(t('set_sys_proxy')), escapeHtml(t('set_sys_proxy_desc')), `<span class="status-chip ok" style="font-family:ui-monospace,monospace">127.0.0.1:${state.proxyPort}</span>`)}
@@ -15308,8 +15323,13 @@ function renderSettingsPane() {
           </div>`
         )}
       </div>`;
+    $('toggleAutoUpdate').onclick = async () => {
+      state.config.ui.auto_check_updates = state.config.ui.auto_check_updates === false;
+      await persistConfig();
+      renderSettingsPane();
+    };
     $('toggleDebugLogs').onclick = async () => {
-      state.config.ui.debug_logs_enabled = !(state.config.ui.debug_logs_enabled !== false);
+      state.config.ui.debug_logs_enabled = !Boolean(state.config.ui.debug_logs_enabled);
       await persistConfig();
       renderMainNav();
       renderSettingsPane();
@@ -15460,7 +15480,7 @@ function scheduleAboutTelemetryTick(delayMs = 1200) {
 
 async function renderAboutSettingsPane(pane) {
   stopAboutTelemetryPolling();
-  const ver = state.appVersion || '0.2.0';
+  const ver = state.version || '0.2.1';
   const modeLbl = state.isPortable ? t('about_portable') : t('about_installed');
 
   const renderWithInfo = (info) => {
@@ -15493,8 +15513,9 @@ async function renderAboutSettingsPane(pane) {
           </div>
         </div>
         <div class="about-actions-row">
+          <button type="button" id="btnAboutCheckUpdate" class="about-btn-update ${state.updateChecking ? 'is-busy' : ''}">${state.updateInfo?.has_update ? Icons.download(14) : Icons.refresh(14)}<span>${escapeHtml(state.updateChecking ? t('about_checking_update') : state.updateInfo?.has_update ? t('about_update_avail', { ver: state.updateInfo.latest_version }) : t('about_check_update'))}</span></button>
           <button type="button" id="btnAboutDiscord" class="about-btn-discord">${Icons.socialDiscord(16)}<span>${escapeHtml(t('about_discord'))}</span>${Icons.externalLink(12)}</button>
-          <button type="button" class="about-btn-ghost is-soon" disabled title="${escapeHtml(t('about_github_soon_tip'))}">${Icons.github(15)}<span>${escapeHtml(t('about_github_soon'))}</span></button>
+          <button type="button" id="btnAboutGithub" class="about-btn-ghost" title="${escapeHtml(t('about_github_tip'))}">${Icons.github(15)}<span>${escapeHtml(t('about_github'))}</span>${Icons.externalLink(12)}</button>
           <button type="button" id="btnAboutOpenData" class="about-btn-ghost">${Icons.folder(14)}<span>${escapeHtml(t('about_open_data'))}</span></button>
           <button type="button" id="btnAboutCopySys" class="about-btn-ghost">${Icons.copy(14)}<span>${escapeHtml(t('about_copy_sys'))}</span></button>
         </div>
@@ -15569,8 +15590,18 @@ async function renderAboutSettingsPane(pane) {
         </div>
       </div>`;
 
+    $('btnAboutCheckUpdate')?.addEventListener('click', () => {
+      if (state.updateInfo?.has_update) {
+        openAppUpdateModal(state.updateInfo);
+      } else {
+        checkForAppUpdates({ manual: true });
+      }
+    });
     $('btnAboutDiscord')?.addEventListener('click', () => {
       invoke('open_external_url', { url: 'https://discord.gg/6K7gjwtMC6' }).catch(() => {});
+    });
+    $('btnAboutGithub')?.addEventListener('click', () => {
+      invoke('open_external_url', { url: 'https://github.com/razeNFR/XtraPlus-Desktop' }).catch(() => {});
     });
     $('btnAboutOpenData')?.addEventListener('click', () => {
       invoke('open_data_dir').catch((e) => showToast(`Erreur ouverture dossier : ${e}`));
@@ -17391,6 +17422,10 @@ function bindTauriEvents() {
       $('btnMiniMute').innerHTML =
         effVol === 0 ? Icons.volumeOff(14) : effVol < 50 ? Icons.volumeLow(14) : Icons.volume(14);
     }
+  });
+
+  listen('app-update-progress', (ev) => {
+    handleAppUpdateProgress(ev.payload);
   });
 }
 
@@ -19709,6 +19744,41 @@ function bindEvents() {
     }
   };
 
+  // Topbar Auto-Update badge + Modal actions
+  $('btnTopUpdate')?.addEventListener('click', () => {
+    if (state.updateInfo?.has_update) {
+      openAppUpdateModal(state.updateInfo);
+    }
+  });
+  $('btnCloseAppUpdate')?.addEventListener('click', () => closeAppUpdateModal());
+  $('btnAppUpdateLater')?.addEventListener('click', () => {
+    if (state.updateDownloading) {
+      invoke('cancel_app_update_download').catch(() => {});
+      state.updateDownloading = false;
+      updateAppUpdateModalButtons();
+    } else {
+      closeAppUpdateModal();
+    }
+  });
+  $('btnAppUpdateSkip')?.addEventListener('click', () => {
+    const nextVer = state.updateInfo?.latest_version;
+    if (nextVer) {
+      try { localStorage.setItem('xtraplus_skipped_update_ver', nextVer); } catch (_) {}
+      showToast(t('upd_skipped_toast', { ver: nextVer }));
+    }
+    closeAppUpdateModal();
+  });
+  $('btnAppUpdateGithub')?.addEventListener('click', () => {
+    const url = state.updateInfo?.release_url || 'https://github.com/razeNFR/XtraPlus-Desktop/releases/latest';
+    invoke('open_external_url', { url }).catch(() => {});
+  });
+  $('btnAppUpdateNow')?.addEventListener('click', () => startAppUpdateInstall());
+  $('appUpdateModal')?.addEventListener('click', (e) => {
+    if (e.target === $('appUpdateModal') && !state.updateDownloading) {
+      closeAppUpdateModal();
+    }
+  });
+
   // Topbar Drops & Whispers buttons
   $('btnTopDrops')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -20690,6 +20760,225 @@ function openHomeCustomizeModal() {
       window.addEventListener('pointercancel', onCancel, { once: true });
     });
   });
+}
+
+// ==================== GITHUB RELEASES AUTO-UPDATER ====================
+function formatUpdateBytes(bytes) {
+  const b = Number(bytes) || 0;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+  return `${b} B`;
+}
+
+function renderUpdateReleaseNotesHtml(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return `<p>${escapeHtml(t('upd_no_notes'))}</p>`;
+  const fmtInline = (line) =>
+    escapeHtml(line)
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+  const lines = txt.split(/\r?\n/);
+  let html = '';
+  let inList = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (inList) { html += '</ul>'; inList = false; }
+      continue;
+    }
+    if (/^#{1,4}\s+/.test(line)) {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += `<h4>${fmtInline(line.replace(/^#{1,4}\s+/, ''))}</h4>`;
+    } else if (/^[-*•]\s+/.test(line)) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${fmtInline(line.replace(/^[-*•]\s+/, ''))}</li>`;
+    } else if (/^>\s*/.test(line)) {
+      if (inList) { html += '</ul>'; inList = false; }
+      const q = line.replace(/^>\s*/, '').replace(/^\[!(NOTE|TIP|IMPORTANT|WARNING)\]\s*/i, '');
+      if (q) html += `<p>${fmtInline(q)}</p>`;
+    } else {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += `<p>${fmtInline(line)}</p>`;
+    }
+  }
+  if (inList) html += '</ul>';
+  return html || `<p>${escapeHtml(t('upd_no_notes'))}</p>`;
+}
+
+function updateTopbarUpdateButton() {
+  const btn = $('btnTopUpdate');
+  const lbl = $('topUpdateLabel');
+  if (!btn || !lbl) return;
+  if (state.updateInfo?.has_update && state.updateInfo.latest_version) {
+    lbl.textContent = `v${state.updateInfo.latest_version}`;
+    btn.title = `${t('upd_available_title')} (v${state.updateInfo.latest_version})`;
+    btn.classList.remove('hidden');
+  } else {
+    btn.classList.add('hidden');
+  }
+}
+
+function updateAboutUpdateButton() {
+  const btn = $('btnAboutCheckUpdate');
+  if (!btn) return;
+  btn.classList.toggle('is-busy', Boolean(state.updateChecking));
+  const icon = state.updateInfo?.has_update ? Icons.download(14) : Icons.refresh(14);
+  const label = state.updateChecking
+    ? t('about_checking_update')
+    : state.updateInfo?.has_update
+      ? t('about_update_avail', { ver: state.updateInfo.latest_version })
+      : t('about_check_update');
+  btn.innerHTML = `${icon}<span>${escapeHtml(label)}</span>`;
+}
+
+function updateAppUpdateModalButtons() {
+  const btnNow = $('btnAppUpdateNow');
+  const btnLater = $('btnAppUpdateLater');
+  const btnSkip = $('btnAppUpdateSkip');
+  const btnGh = $('btnAppUpdateGithub');
+  const btnClose = $('btnCloseAppUpdate');
+  if (btnGh) btnGh.innerHTML = `${Icons.github(13)}<span>${escapeHtml(t('upd_view_github'))}</span>${Icons.externalLink(11)}`;
+  if (btnNow) {
+    btnNow.innerHTML = `${Icons.download(13)}<span>${escapeHtml(t('upd_update_now'))}</span>`;
+    btnNow.disabled = Boolean(state.updateDownloading);
+  }
+  if (btnLater) {
+    btnLater.textContent = state.updateDownloading ? t('upd_cancel') : t('upd_later');
+  }
+  if (btnSkip) {
+    btnSkip.classList.toggle('hidden', Boolean(state.updateDownloading));
+  }
+  if (btnClose) {
+    btnClose.disabled = Boolean(state.updateDownloading);
+  }
+}
+
+function openAppUpdateModal(info) {
+  if (!info || !info.has_update) return;
+  const modal = $('appUpdateModal');
+  if (!modal) return;
+  const cur = info.current_version || state.version || '0.2.1';
+  const next = info.latest_version || '';
+  if ($('appUpdateVerBadge')) $('appUpdateVerBadge').textContent = `v${next}`;
+  if ($('appUpdateSubtitle')) {
+    $('appUpdateSubtitle').textContent = t('upd_modal_sub', { cur: `v${cur}`, next: `v${next}` });
+  }
+  if ($('appUpdateNotes')) {
+    $('appUpdateNotes').innerHTML = renderUpdateReleaseNotesHtml(info.release_notes);
+  }
+  if (!state.updateDownloading) {
+    $('appUpdateProgressWrap')?.classList.add('hidden');
+    if ($('appUpdateProgressFill')) $('appUpdateProgressFill').style.width = '0%';
+  }
+  const errBox = $('appUpdateError');
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.classList.add('hidden');
+  }
+  updateAppUpdateModalButtons();
+  modal.classList.remove('hidden');
+}
+
+function closeAppUpdateModal() {
+  if (state.updateDownloading) return;
+  $('appUpdateModal')?.classList.add('hidden');
+}
+
+function handleAppUpdateProgress(p) {
+  if (!p) return;
+  const wrap = $('appUpdateProgressWrap');
+  const phaseEl = $('appUpdateProgressPhase');
+  const metaEl = $('appUpdateProgressMeta');
+  const fillEl = $('appUpdateProgressFill');
+  if (!wrap) return;
+  if (p.phase === 'canceled') {
+    state.updateDownloading = false;
+    wrap.classList.add('hidden');
+    updateAppUpdateModalButtons();
+    return;
+  }
+  wrap.classList.remove('hidden');
+  const pct = Math.max(0, Math.min(100, Number(p.pct) || 0));
+  if (fillEl) fillEl.style.width = `${pct}%`;
+  if (phaseEl) {
+    if (p.phase === 'verifying') phaseEl.textContent = t('upd_verifying');
+    else if (p.phase === 'launching') phaseEl.textContent = t('upd_launching');
+    else phaseEl.textContent = t('upd_downloading');
+  }
+  if (metaEl) {
+    const dl = Number(p.downloaded) || 0;
+    const tot = Number(p.total) || 0;
+    metaEl.textContent = tot > 0
+      ? `${formatUpdateBytes(dl)} / ${formatUpdateBytes(tot)} · ${pct}%`
+      : formatUpdateBytes(dl);
+  }
+}
+
+async function startAppUpdateInstall() {
+  const info = state.updateInfo;
+  if (!info?.has_update || !info.asset_url || state.updateDownloading) return;
+  state.updateDownloading = true;
+  const errBox = $('appUpdateError');
+  if (errBox) { errBox.textContent = ''; errBox.classList.add('hidden'); }
+  $('appUpdateProgressWrap')?.classList.remove('hidden');
+  handleAppUpdateProgress({ phase: 'downloading', downloaded: 0, total: info.asset_size || 0, pct: 0 });
+  updateAppUpdateModalButtons();
+  try {
+    await invoke('download_and_install_update', {
+      asset_url: info.asset_url,
+      asset_name: info.asset_name,
+      asset_size: info.asset_size,
+      expected_sha256: info.expected_sha256,
+    });
+  } catch (err) {
+    state.updateDownloading = false;
+    updateAppUpdateModalButtons();
+    const msg = String(err?.message || err || '');
+    if (!/cancel/i.test(msg) && errBox) {
+      errBox.textContent = msg;
+      errBox.classList.remove('hidden');
+    }
+  }
+}
+
+async function checkForAppUpdates({ manual = false } = {}) {
+  if (state.updateChecking) return null;
+  state.updateChecking = true;
+  updateAboutUpdateButton();
+  try {
+    const res = await invoke('check_app_update', { manual });
+    if (res?.skipped) return res;
+    state.updateInfo = res;
+    updateTopbarUpdateButton();
+    if (res?.has_update) {
+      if (manual) {
+        openAppUpdateModal(res);
+      } else {
+        let skipped = '';
+        try { skipped = localStorage.getItem('xtraplus_skipped_update_ver') || ''; } catch (_) {}
+        if (skipped !== res.latest_version && state.updatePromptedVer !== res.latest_version) {
+          state.updatePromptedVer = res.latest_version;
+          if (state.view === 'watch') {
+            showToast(t('upd_new_toast', { ver: res.latest_version }));
+          } else {
+            openAppUpdateModal(res);
+          }
+        }
+      }
+    } else if (manual) {
+      showToast(t('upd_up_to_date_toast', { ver: res?.current_version || state.version || '0.2.1' }));
+    }
+    return res;
+  } catch (err) {
+    if (manual) {
+      showToast(t('upd_check_error', { err: String(err?.message || err || 'Network error') }));
+    }
+    return null;
+  } finally {
+    state.updateChecking = false;
+    updateAboutUpdateButton();
+  }
 }
 
 window.addEventListener('DOMContentLoaded', init);

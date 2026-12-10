@@ -490,8 +490,10 @@ pub struct UiConfig {
     pub live_notifications_enabled: bool,
     pub preferred_languages: Vec<String>,
     pub hidden_categories: Vec<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub debug_logs_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub sidebar_hide_offline: bool,
     #[serde(default)]
@@ -552,7 +554,8 @@ impl Default for UiConfig {
             live_notifications_enabled: true,
             preferred_languages: vec!["auto".to_string()],
             hidden_categories: Vec::new(),
-            debug_logs_enabled: true,
+            debug_logs_enabled: false,
+            auto_check_updates: true,
             sidebar_hide_offline: false,
             sidebar_always_expanded: false,
             sidebar_hide_recommended: false,
@@ -826,5 +829,28 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         std::fs::write(path, json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_ui_has_logs_off_and_auto_updates_on() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.ui.debug_logs_enabled);
+        assert!(cfg.ui.auto_check_updates);
+    }
+
+    #[test]
+    fn deserializing_missing_ui_flags_uses_expected_defaults() {
+        let mut val = serde_json::to_value(AppConfig::default()).expect("serialize");
+        let ui = val.get_mut("ui").and_then(|v| v.as_object_mut()).expect("ui obj");
+        ui.remove("debug_logs_enabled");
+        ui.remove("auto_check_updates");
+        let parsed: AppConfig = serde_json::from_value(val).expect("deserialize");
+        assert!(!parsed.ui.debug_logs_enabled);
+        assert!(parsed.ui.auto_check_updates);
     }
 }

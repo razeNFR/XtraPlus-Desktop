@@ -13,7 +13,9 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const http = require('http');
+const https = require('https');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
@@ -72,7 +74,18 @@ let backendPort = 0;
 let backendToken = crypto.randomBytes(24).toString('hex');
 let eventsReq = null;
 let shuttingDown = false;
+let activeUpdateDownload = null;
 const backendHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+
+const GITHUB_REPO = 'razeNFR/XtraPlus-Desktop';
+const GITHUB_LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const GITHUB_RELEASES_PAGE = `https://github.com/${GITHUB_REPO}/releases`;
+const ALLOWED_UPDATE_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+]);
 
 function resolveBackendBinary() {
   if (app.isPackaged) {
@@ -654,6 +667,358 @@ async function handlePipStartDragging() {
 }
 
 // ---------------------------------------------------------------------------
+// Native GitHub Releases Auto-Updater (unsigned NSIS installer safe)
+// ---------------------------------------------------------------------------
+function parseSemver(verStr) {
+  const clean = String(verStr || '').trim().replace(/^v/i, '');
+  if (!clean) return null;
+  const [core, pre = ''] = clean.split('-', 2);
+  const parts = core.split('.').map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  while (parts.length < 3) parts.push(0);
+  return { major: parts[0], minor: parts[1], patch: parts[2], pre };
+}
+
+function compareSemver(aStr, bStr) {
+  const a = parseSemver(aStr);
+  const b = parseSemver(bStr);
+  if (!a || !b) return 0;
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.pre === b.pre) return 0;
+  if (!a.pre) return 1;
+  if (!b.pre) return -1;
+  return a.pre.localeCompare(b.pre);
+}
+
+function extractSha256FromRelease(release, asset) {
+  if (asset && typeof asset.digest === 'string') {
+    const m = asset.digest.trim().match(/^sha256:([a-fA-F0-9]{64})$/);
+    if (m) return m[1].toLowerCase();
+  }
+  const body = String(release?.body || '');
+  if (!body) return '';
+  const labeled = body.match(/sha-?256[^\r\n`a-fA-F0-9]{0,20}`?([a-fA-F0-9]{64})`?/i);
+  if (labeled) return labeled[1].toLowerCase();
+  if (asset?.name) {
+    const escaped = asset.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const paired = body.match(new RegExp(`([a-fA-F0-9]{64})\\s+\\*?${escaped}`, 'i'));
+    if (paired) return paired[1].toLowerCase();
+  }
+  return '';
+}
+
+function isAllowedUpdateUrl(rawUrl, isInitial = false) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || ''));
+  } catch (_) {
+    return false;
+  }
+  if (u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase();
+  if (!ALLOWED_UPDATE_DOWNLOAD_HOSTS.has(host)) return false;
+  if (host === 'github.com') {
+    return u.pathname.startsWith(`/${GITHUB_REPO}/releases/download/`);
+  }
+  if (isInitial) {
+    return false;
+  }
+  return true;
+}
+
+function httpsGetJson(rawUrl, headers = {}, timeoutMs = 10000, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(rawUrl, { headers, timeout: timeoutMs }, (res) => {
+      const code = res.statusCode || 0;
+      if (code >= 300 && code < 400 && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, rawUrl).toString();
+        return resolve(httpsGetJson(nextUrl, headers, timeoutMs, redirectsLeft - 1));
+      }
+      let raw = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        raw += chunk;
+        if (raw.length > 2 * 1024 * 1024) {
+          req.destroy(new Error('GitHub API response too large'));
+        }
+      });
+      res.on('end', () => {
+        if (code < 200 || code >= 300) {
+          return reject(new Error(`GitHub API HTTP ${code}`));
+        }
+        try {
+          resolve(JSON.parse(raw));
+        } catch (err) {
+          reject(new Error(`Invalid GitHub API JSON: ${err.message}`));
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('GitHub API request timed out')));
+    req.on('error', reject);
+  });
+}
+
+async function handleCheckAppUpdate(args = {}) {
+  const currentVersion = app.getVersion();
+  if (SMOKE_TEST && !args?.manual) {
+    return {
+      has_update: false,
+      skipped: true,
+      current_version: currentVersion,
+      latest_version: currentVersion,
+      release_url: GITHUB_RELEASES_PAGE,
+    };
+  }
+
+  const release = await httpsGetJson(GITHUB_LATEST_RELEASE_URL, {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': `XtraPlus-Desktop/${currentVersion}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+  });
+
+  if (!release || release.draft || release.prerelease) {
+    return {
+      has_update: false,
+      current_version: currentVersion,
+      latest_version: currentVersion,
+      release_url: GITHUB_RELEASES_PAGE,
+    };
+  }
+
+  const tagName = String(release.tag_name || '').trim();
+  const latestVersion = tagName.replace(/^v/i, '');
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const exeAsset =
+    assets.find((a) => /^XtraPlus-Desktop-Setup-.*\.exe$/i.test(String(a?.name || ''))) ||
+    assets.find((a) => /\.exe$/i.test(String(a?.name || ''))) ||
+    null;
+
+  const hasUpdate = Boolean(
+    latestVersion &&
+      compareSemver(latestVersion, currentVersion) > 0 &&
+      exeAsset &&
+      isAllowedUpdateUrl(exeAsset.browser_download_url, true)
+  );
+
+  return {
+    has_update: hasUpdate,
+    current_version: currentVersion,
+    latest_version: latestVersion || currentVersion,
+    tag_name: tagName,
+    release_name: String(release.name || tagName || `v${latestVersion}`),
+    release_url: String(release.html_url || GITHUB_RELEASES_PAGE),
+    release_notes: String(release.body || ''),
+    published_at: String(release.published_at || ''),
+    asset_name: exeAsset ? String(exeAsset.name || '') : '',
+    asset_url: exeAsset ? String(exeAsset.browser_download_url || '') : '',
+    asset_size: exeAsset ? Number(exeAsset.size || 0) : 0,
+    expected_sha256: extractSha256FromRelease(release, exeAsset),
+  };
+}
+
+function handleCancelAppUpdateDownload() {
+  if (!activeUpdateDownload) return { canceled: false };
+  activeUpdateDownload.canceled = true;
+  try { activeUpdateDownload.req?.destroy(); } catch (_) {}
+  try { activeUpdateDownload.res?.destroy(); } catch (_) {}
+  try { activeUpdateDownload.fileStream?.destroy(); } catch (_) {}
+  if (activeUpdateDownload.partPath) {
+    try { fs.unlinkSync(activeUpdateDownload.partPath); } catch (_) {}
+  }
+  activeUpdateDownload = null;
+  emitToWindow(mainWindow, 'app-update-progress', { phase: 'canceled', downloaded: 0, total: 0, pct: 0 });
+  return { canceled: true };
+}
+
+function streamDownloadToFile(rawUrl, partPath, expectedSize, stateObj, redirectsLeft = 6) {
+  return new Promise((resolve, reject) => {
+    if (stateObj.canceled) return reject(new Error('Download canceled'));
+    const req = https.get(
+      rawUrl,
+      {
+        headers: {
+          'User-Agent': `XtraPlus-Desktop/${app.getVersion()}`,
+          Accept: 'application/octet-stream',
+        },
+        timeout: 30000,
+      },
+      (res) => {
+        stateObj.res = res;
+        const code = res.statusCode || 0;
+        if (code >= 300 && code < 400 && res.headers.location && redirectsLeft > 0) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, rawUrl).toString();
+          if (!isAllowedUpdateUrl(nextUrl, false)) {
+            return reject(new Error('Blocked unexpected update redirect host'));
+          }
+          return resolve(
+            streamDownloadToFile(nextUrl, partPath, expectedSize, stateObj, redirectsLeft - 1)
+          );
+        }
+        if (code < 200 || code >= 300) {
+          res.resume();
+          return reject(new Error(`Update download failed (HTTP ${code})`));
+        }
+
+        const total = Number(res.headers['content-length'] || expectedSize || 0);
+        const hash = crypto.createHash('sha256');
+        const out = fs.createWriteStream(partPath);
+        stateObj.fileStream = out;
+
+        let downloaded = 0;
+        let lastEmitAt = 0;
+        let settled = false;
+
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          try { out.destroy(); } catch (_) {}
+          try { res.destroy(); } catch (_) {}
+          reject(err);
+        };
+
+        out.on('error', fail);
+        res.on('error', fail);
+
+        res.on('data', (chunk) => {
+          if (stateObj.canceled) {
+            fail(new Error('Download canceled'));
+            return;
+          }
+          downloaded += chunk.length;
+          hash.update(chunk);
+          if (!out.write(chunk)) {
+            res.pause();
+            out.once('drain', () => {
+              if (!stateObj.canceled) res.resume();
+            });
+          }
+          const now = Date.now();
+          if (now - lastEmitAt >= 120 || (total > 0 && downloaded >= total)) {
+            lastEmitAt = now;
+            const pct = total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : 0;
+            emitToWindow(mainWindow, 'app-update-progress', {
+              phase: 'downloading',
+              downloaded,
+              total,
+              pct,
+            });
+          }
+        });
+
+        res.on('end', () => {
+          if (stateObj.canceled) return fail(new Error('Download canceled'));
+          out.end(() => {
+            if (settled) return;
+            settled = true;
+            resolve({
+              downloaded,
+              total: total || downloaded,
+              sha256: hash.digest('hex').toLowerCase(),
+            });
+          });
+        });
+      }
+    );
+    stateObj.req = req;
+    req.on('timeout', () => req.destroy(new Error('Update download timed out')));
+    req.on('error', (err) => {
+      if (stateObj.canceled) reject(new Error('Download canceled'));
+      else reject(err);
+    });
+  });
+}
+
+async function handleDownloadAndInstallUpdate(args = {}) {
+  if (activeUpdateDownload) {
+    throw new Error('An update download is already in progress');
+  }
+  const assetUrl = String(args.asset_url || args.assetUrl || '').trim();
+  if (!isAllowedUpdateUrl(assetUrl, true)) {
+    throw new Error('Invalid update download URL');
+  }
+  const rawName = path.basename(String(args.asset_name || args.assetName || 'XtraPlus-Desktop-Setup.exe'));
+  const safeName = /^[a-zA-Z0-9._-]+\.exe$/i.test(rawName) ? rawName : 'XtraPlus-Desktop-Setup.exe';
+  const expectedSize = Number(args.asset_size || args.assetSize || 0);
+  const expectedSha256 = String(args.expected_sha256 || args.expectedSha256 || '').trim().toLowerCase();
+
+  const updateDir = path.join(os.tmpdir(), 'XtraPlus-Desktop-Update');
+  fs.mkdirSync(updateDir, { recursive: true });
+  const destPath = path.join(updateDir, safeName);
+  const partPath = `${destPath}.part`;
+  try { fs.unlinkSync(partPath); } catch (_) {}
+  try { fs.unlinkSync(destPath); } catch (_) {}
+
+  const dlState = { canceled: false, req: null, res: null, fileStream: null, partPath };
+  activeUpdateDownload = dlState;
+
+  try {
+    emitToWindow(mainWindow, 'app-update-progress', {
+      phase: 'downloading',
+      downloaded: 0,
+      total: expectedSize,
+      pct: 0,
+    });
+
+    const result = await streamDownloadToFile(assetUrl, partPath, expectedSize, dlState);
+    if (dlState.canceled) {
+      throw new Error('Download canceled');
+    }
+
+    emitToWindow(mainWindow, 'app-update-progress', {
+      phase: 'verifying',
+      downloaded: result.downloaded,
+      total: result.total,
+      pct: 100,
+    });
+
+    if (result.downloaded < 1024 * 1024) {
+      throw new Error('Downloaded installer appears incomplete');
+    }
+    if (expectedSize > 0 && result.downloaded !== expectedSize) {
+      throw new Error(`Installer size mismatch (${result.downloaded} vs ${expectedSize} bytes)`);
+    }
+    if (/^[a-f0-9]{64}$/.test(expectedSha256) && result.sha256 !== expectedSha256) {
+      throw new Error('Installer SHA-256 checksum verification failed');
+    }
+
+    fs.renameSync(partPath, destPath);
+    activeUpdateDownload = null;
+
+    emitToWindow(mainWindow, 'app-update-progress', {
+      phase: 'launching',
+      downloaded: result.downloaded,
+      total: result.total,
+      pct: 100,
+    });
+
+    const child = spawn(destPath, [], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+
+    // Quit cleanly right after launching the NSIS installer so no files remain locked.
+    setTimeout(() => {
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        try { pipWindow.destroy(); } catch (_) {}
+      }
+      stopBackend();
+      app.quit();
+    }, 350);
+
+    return { ok: true, path: destPath, sha256: result.sha256 };
+  } catch (err) {
+    activeUpdateDownload = null;
+    try { fs.unlinkSync(partPath); } catch (_) {}
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // IPC Router (matches every Tauri invoke() call 1:1)
 // ---------------------------------------------------------------------------
 ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
@@ -723,6 +1088,12 @@ ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
         auxAttributes: gpuInfo?.auxAttributes || null,
       };
     }
+    case 'check_app_update':
+      return handleCheckAppUpdate(args);
+    case 'download_and_install_update':
+      return handleDownloadAndInstallUpdate(args);
+    case 'cancel_app_update_download':
+      return handleCancelAppUpdateDownload();
     case 'copy_to_clipboard':
       if (typeof args.text === 'string') {
         clipboard.writeText(args.text);
