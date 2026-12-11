@@ -548,6 +548,8 @@ pub struct UiConfig {
     pub preferred_languages: Vec<String>,
     pub hidden_categories: Vec<String>,
     #[serde(default)]
+    pub hidden_channels: Vec<String>,
+    #[serde(default)]
     pub debug_logs_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
@@ -620,6 +622,7 @@ impl Default for UiConfig {
             live_notifications_enabled: true,
             preferred_languages: vec!["auto".to_string()],
             hidden_categories: Vec::new(),
+            hidden_channels: Vec::new(),
             debug_logs_enabled: false,
             auto_check_updates: true,
             sidebar_hide_offline: false,

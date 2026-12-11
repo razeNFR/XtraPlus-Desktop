@@ -8,6 +8,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 pub const TWITCH_IRC_WS: &str = "wss://irc-ws.chat.twitch.tv:443";
 pub const TWITCH_PUBSUB_WS: &str = "wss://pubsub-edge.twitch.tv";
+pub const TWITCH_WEB_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+pub const TWITCH_DEVICE_AUTH_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaidInfo {
@@ -162,6 +164,8 @@ pub fn spawn_chat_session(
     channel_login: String,
     channel_id: String,
     oauth_token: Option<String>,
+    client_id: Option<String>,
+    user_id: Option<String>,
     nick: Option<String>,
     event_tx: mpsc::UnboundedSender<ChatEvent>,
 ) -> ChatHandle {
@@ -173,9 +177,19 @@ pub fn spawn_chat_session(
         let cid = channel_id.clone();
         let ch_em = ch.clone();
         let tok_em = oauth_token.clone();
+        let client_id_em = client_id.clone();
+        let uid_em = user_id.clone();
         let tx = event_tx.clone();
         tokio::spawn(async move {
-            if let Ok(emotes) = fetch_third_party_emotes(&cid, &ch_em, tok_em.as_deref()).await {
+            if let Ok(emotes) = fetch_third_party_emotes(
+                &cid,
+                &ch_em,
+                tok_em.as_deref(),
+                client_id_em.as_deref(),
+                uid_em.as_deref(),
+            )
+            .await
+            {
                 let _ = tx.send(ChatEvent::EmotesLoaded(emotes));
             }
         });
@@ -773,6 +787,8 @@ pub async fn fetch_third_party_emotes(
     channel_id: &str,
     channel_login: &str,
     oauth_token: Option<&str>,
+    client_id: Option<&str>,
+    user_id: Option<&str>,
 ) -> Result<HashMap<String, ThirdPartyEmote>> {
     let client = shared_chat_http();
     let mut map = HashMap::new();
@@ -812,145 +828,271 @@ pub async fn fetch_third_party_emotes(
     }
 
     let ch_lower = channel_login.trim().to_lowercase();
+    let ch_id_clean = channel_id.trim();
+    let matched_cid = client_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(TWITCH_WEB_CLIENT_ID);
+    let mut gql_user_sets_loaded = false;
 
-    // Load the logged-in user's ACTUALLY UNLOCKED Twitch emote sets:
-    // - set "0" / GLOBALS / SMILIES -> scope "global"
-    // - owned on current channel -> scope "channel"
-    // - TWO_FACTOR, LIMITED_TIME, HYPE_TRAIN, other-channel subs -> scope "unlocked"
+    // 1) Load the logged-in user's ACTUALLY UNLOCKED Twitch emote sets via GQL using the token's MATCHING Client-ID
+    //    (fixes code_token being rejected when paired with the hardcoded web Client-ID!)
+    //    - set "0" / GLOBALS / SMILIES -> scope "global"
+    //    - owned on current channel -> scope "channel"
+    //    - TWO_FACTOR, LIMITED_TIME, HYPE_TRAIN, other-channel subs -> scope "unlocked"
     if let Some(tok) = oauth_token.filter(|s| !s.is_empty()) {
         let user_em_body = serde_json::json!({
             "query": "query { currentUser { emoteSets { id owner { login } emotes { id token assetType type } } } }"
         });
-        if let Ok(resp) = client
-            .post("https://gql.twitch.tv/gql")
-            .header("Client-ID", "kimne78kx3ncx6brgo4mv6wki5h1ko")
-            .header("Authorization", format!("OAuth {tok}"))
-            .json(&user_em_body)
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let Some(sets) = val["data"]["currentUser"]["emoteSets"].as_array() {
-                    for s in sets {
-                        let set_id = s["id"].as_str().unwrap_or("");
-                        let owner_login = s["owner"]["login"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_lowercase();
-                        let is_global_set = set_id == "0";
-                        let is_this_channel = !ch_lower.is_empty() && owner_login == ch_lower;
-                        if let Some(ems) = s["emotes"].as_array() {
-                            for e in ems {
-                                let (Some(id), Some(token)) = (e["id"].as_str(), e["token"].as_str()) else { continue };
-                                owned_twitch_codes.insert(token.to_string());
-                                let anim = e["assetType"].as_str().map(|a| a.eq_ignore_ascii_case("ANIMATED")).unwrap_or(false);
-                                let etype = e["type"].as_str().unwrap_or("");
-                                let scope = if is_this_channel {
-                                    "channel"
-                                } else if is_global_set
-                                    || etype.eq_ignore_ascii_case("GLOBALS")
-                                    || etype.eq_ignore_ascii_case("SMILIES")
-                                {
-                                    "global"
-                                } else {
-                                    "unlocked"
-                                };
-                                let ord = next_ord(&mut seq);
-                                map.insert(
-                                    token.to_string(),
-                                    ThirdPartyEmote {
-                                        code: token.to_string(),
-                                        provider: "Twitch".into(),
-                                        scope: scope.into(),
-                                        url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
-                                        animated: anim,
-                                        zero_width: false,
-                                        locked: false,
-                                        order: ord,
-                                    },
-                                );
+        let mut candidate_cids = vec![matched_cid];
+        if matched_cid != TWITCH_DEVICE_AUTH_CLIENT_ID {
+            candidate_cids.push(TWITCH_DEVICE_AUTH_CLIENT_ID);
+        }
+        if matched_cid != TWITCH_WEB_CLIENT_ID {
+            candidate_cids.push(TWITCH_WEB_CLIENT_ID);
+        }
+        for cid in candidate_cids {
+            if let Ok(resp) = client
+                .post("https://gql.twitch.tv/gql")
+                .header("Client-ID", cid)
+                .header("Authorization", format!("OAuth {tok}"))
+                .json(&user_em_body)
+                .send()
+                .await
+            {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(sets) = val["data"]["currentUser"]["emoteSets"].as_array() {
+                        if !sets.is_empty() {
+                            gql_user_sets_loaded = true;
+                            for s in sets {
+                                let set_id = s["id"].as_str().unwrap_or("");
+                                let owner_login = s["owner"]["login"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                let is_global_set = set_id == "0";
+                                let is_this_channel = !ch_lower.is_empty() && owner_login == ch_lower;
+                                if let Some(ems) = s["emotes"].as_array() {
+                                    for e in ems {
+                                        let (Some(id), Some(token)) = (e["id"].as_str(), e["token"].as_str()) else { continue };
+                                        owned_twitch_codes.insert(token.to_string());
+                                        let anim = e["assetType"].as_str().map(|a| a.eq_ignore_ascii_case("ANIMATED")).unwrap_or(false);
+                                        let etype = e["type"].as_str().unwrap_or("");
+                                        let scope = if is_this_channel {
+                                            "channel"
+                                        } else if is_global_set
+                                            || etype.eq_ignore_ascii_case("GLOBALS")
+                                            || etype.eq_ignore_ascii_case("SMILIES")
+                                        {
+                                            "global"
+                                        } else {
+                                            "unlocked"
+                                        };
+                                        let ord = next_ord(&mut seq);
+                                        map.insert(
+                                            token.to_string(),
+                                            ThirdPartyEmote {
+                                                code: token.to_string(),
+                                                provider: "Twitch".into(),
+                                                scope: scope.into(),
+                                                url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+                                                animated: anim,
+                                                zero_width: false,
+                                                locked: false,
+                                                order: ord,
+                                            },
+                                        );
+                                    }
+                                }
                             }
+                            break;
                         }
+                    }
+                }
+            }
+        }
+
+        // 2) Official Twitch Helix fallback (`/helix/chat/emotes/user`) — loads ALL user unlocked emotes
+        //    (other-channel subs, follower, bits, hype train, globals) with pagination if GQL didn't return them!
+        if !gql_user_sets_loaded {
+            if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut cursor: Option<String> = None;
+                for _page in 0..10 {
+                    let mut url = format!("https://api.twitch.tv/helix/chat/emotes/user?user_id={uid}");
+                    if !ch_id_clean.is_empty() {
+                        url.push_str(&format!("&broadcaster_id={ch_id_clean}"));
+                    }
+                    if let Some(ref c) = cursor {
+                        url.push_str(&format!("&after={c}"));
+                    }
+                    let Ok(resp) = client
+                        .get(&url)
+                        .header("Client-Id", matched_cid)
+                        .header("Authorization", format!("Bearer {tok}"))
+                        .send()
+                        .await
+                    else {
+                        break;
+                    };
+                    if !resp.status().is_success() {
+                        break;
+                    }
+                    let Ok(val) = resp.json::<serde_json::Value>().await else {
+                        break;
+                    };
+                    let added = ingest_helix_user_emotes(
+                        &mut map,
+                        &mut owned_twitch_codes,
+                        &val["data"],
+                        ch_id_clean,
+                        &mut seq,
+                    );
+                    if added == 0 {
+                        break;
+                    }
+                    cursor = val["pagination"]["cursor"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if cursor.is_none() {
+                        break;
                     }
                 }
             }
         }
     }
 
-    // Channel native Twitch emotes (Follower emotes + Sub emotes) via GQL
+    // 3) Full Twitch Global emote set fallback (set "0") when logged out or if only the 38 hardcoded globals loaded
+    if owned_twitch_codes.len() <= TWITCH_GLOBALS.len() {
+        let glob_body = serde_json::json!({
+            "query": "query { emoteSet(id: \"0\") { emotes { id token assetType type } } }"
+        });
+        if let Ok(resp) = client
+            .post("https://gql.twitch.tv/gql")
+            .header("Client-ID", TWITCH_WEB_CLIENT_ID)
+            .json(&glob_body)
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(ems) = val["data"]["emoteSet"]["emotes"].as_array() {
+                    for e in ems {
+                        let (Some(id), Some(token)) = (e["id"].as_str(), e["token"].as_str()) else { continue };
+                        owned_twitch_codes.insert(token.to_string());
+                        let anim = e["assetType"].as_str().map(|a| a.eq_ignore_ascii_case("ANIMATED")).unwrap_or(false);
+                        let ord = next_ord(&mut seq);
+                        map.entry(token.to_string()).or_insert(ThirdPartyEmote {
+                            code: token.to_string(),
+                            provider: "Twitch".into(),
+                            scope: "global".into(),
+                            url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+                            animated: anim,
+                            zero_width: false,
+                            locked: false,
+                            order: ord,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) Channel native Twitch emotes (Follower emotes + Sub emotes) via GQL (with matching Client-ID + unauth fallback)
     if !ch_lower.is_empty() {
         let gql_body = serde_json::json!({
             "query": "query($login:String!){user(login:$login){self{follower{followedAt}} channel{localEmoteSets{id emotes{id token assetType type}}} subscriptionProducts{emotes{id token assetType}}}}",
             "variables": { "login": ch_lower }
         });
-        let mut req = client
-            .post("https://gql.twitch.tv/gql")
-            .header("Client-ID", "kimne78kx3ncx6brgo4mv6wki5h1ko")
-            .json(&gql_body);
+        let mut user_val = serde_json::Value::Null;
         if let Some(tok) = oauth_token.filter(|s| !s.is_empty()) {
-            req = req.header("Authorization", format!("OAuth {tok}"));
+            if let Ok(resp) = client
+                .post("https://gql.twitch.tv/gql")
+                .header("Client-ID", matched_cid)
+                .header("Authorization", format!("OAuth {tok}"))
+                .json(&gql_body)
+                .send()
+                .await
+            {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if !val["data"]["user"].is_null() {
+                        user_val = val["data"]["user"].clone();
+                    }
+                }
+            }
         }
-        if let Ok(resp) = req.send().await {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                let user_obj = &val["data"]["user"];
-                let is_follower = !user_obj["self"]["follower"].is_null();
+        if user_val.is_null() {
+            if let Ok(resp) = client
+                .post("https://gql.twitch.tv/gql")
+                .header("Client-ID", TWITCH_WEB_CLIENT_ID)
+                .json(&gql_body)
+                .send()
+                .await
+            {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    user_val = val["data"]["user"].clone();
+                }
+            }
+        }
+        if !user_val.is_null() {
+            let user_obj = &user_val;
+            let is_follower = !user_obj["self"]["follower"].is_null();
 
-                // 1) Follower / local channel emotes FIRST (unlocked if following!)
-                if let Some(local_sets) = user_obj["channel"]["localEmoteSets"].as_array() {
-                    for ls in local_sets {
-                        if let Some(ems) = ls["emotes"].as_array() {
-                            for e in ems {
-                                let (Some(id), Some(token)) = (e["id"].as_str(), e["token"].as_str()) else { continue };
-                                let anim = e["assetType"].as_str().map(|a| a.eq_ignore_ascii_case("ANIMATED")).unwrap_or(false);
-                                let etype = e["type"].as_str().unwrap_or("");
-                                let is_unlocked = owned_twitch_codes.contains(token)
-                                    || (is_follower && etype.eq_ignore_ascii_case("FOLLOWER"));
-                                if is_unlocked {
-                                    owned_twitch_codes.insert(token.to_string());
-                                }
-                                let ord = next_ord(&mut seq);
-                                map.insert(
-                                    token.to_string(),
-                                    ThirdPartyEmote {
-                                        code: token.to_string(),
-                                        provider: "Twitch".into(),
-                                        scope: "channel".into(),
-                                        url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
-                                        animated: anim,
-                                        zero_width: false,
-                                        locked: !is_unlocked,
-                                        order: ord,
-                                    },
-                                );
+            // 1) Follower / local channel emotes FIRST (unlocked if following!)
+            if let Some(local_sets) = user_obj["channel"]["localEmoteSets"].as_array() {
+                for ls in local_sets {
+                    if let Some(ems) = ls["emotes"].as_array() {
+                        for e in ems {
+                            let (Some(id), Some(token)) = (e["id"].as_str(), e["token"].as_str()) else { continue };
+                            let anim = e["assetType"].as_str().map(|a| a.eq_ignore_ascii_case("ANIMATED")).unwrap_or(false);
+                            let etype = e["type"].as_str().unwrap_or("");
+                            let is_unlocked = owned_twitch_codes.contains(token)
+                                || (is_follower && etype.eq_ignore_ascii_case("FOLLOWER"));
+                            if is_unlocked {
+                                owned_twitch_codes.insert(token.to_string());
                             }
+                            let ord = next_ord(&mut seq);
+                            map.insert(
+                                token.to_string(),
+                                ThirdPartyEmote {
+                                    code: token.to_string(),
+                                    provider: "Twitch".into(),
+                                    scope: "channel".into(),
+                                    url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+                                    animated: anim,
+                                    zero_width: false,
+                                    locked: !is_unlocked,
+                                    order: ord,
+                                },
+                            );
                         }
                     }
                 }
+            }
 
-                // 2) Subscriber emotes (unlocked if owned, else marked locked)
-                if let Some(prods) = user_obj["subscriptionProducts"].as_array() {
-                    for p in prods {
-                        if let Some(ems) = p["emotes"].as_array() {
-                            for e in ems {
-                                let Some(id) = e["id"].as_str() else { continue };
-                                let Some(token) = e["token"].as_str() else { continue };
-                                let anim = e["assetType"].as_str().map(|a| a.eq_ignore_ascii_case("ANIMATED")).unwrap_or(false);
-                                let is_locked = !owned_twitch_codes.contains(token);
-                                let ord = next_ord(&mut seq);
-                                map.insert(
-                                    token.to_string(),
-                                    ThirdPartyEmote {
-                                        code: token.to_string(),
-                                        provider: "Twitch".into(),
-                                        scope: "channel".into(),
-                                        url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
-                                        animated: anim,
-                                        zero_width: false,
-                                        locked: is_locked,
-                                        order: ord,
-                                    },
-                                );
-                            }
+            // 2) Subscriber emotes (unlocked if owned, else marked locked)
+            if let Some(prods) = user_obj["subscriptionProducts"].as_array() {
+                for p in prods {
+                    if let Some(ems) = p["emotes"].as_array() {
+                        for e in ems {
+                            let Some(id) = e["id"].as_str() else { continue };
+                            let Some(token) = e["token"].as_str() else { continue };
+                            let anim = e["assetType"].as_str().map(|a| a.eq_ignore_ascii_case("ANIMATED")).unwrap_or(false);
+                            let is_locked = !owned_twitch_codes.contains(token);
+                            let ord = next_ord(&mut seq);
+                            map.insert(
+                                token.to_string(),
+                                ThirdPartyEmote {
+                                    code: token.to_string(),
+                                    provider: "Twitch".into(),
+                                    scope: "channel".into(),
+                                    url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+                                    animated: anim,
+                                    zero_width: false,
+                                    locked: is_locked,
+                                    order: ord,
+                                },
+                            );
                         }
                     }
                 }
@@ -1045,6 +1187,56 @@ pub async fn fetch_third_party_emotes(
     }
 
     Ok(map)
+}
+
+fn ingest_helix_user_emotes(
+    map: &mut HashMap<String, ThirdPartyEmote>,
+    owned: &mut std::collections::HashSet<String>,
+    val: &serde_json::Value,
+    channel_id: &str,
+    seq: &mut u32,
+) -> usize {
+    let Some(arr) = val.as_array() else { return 0 };
+    let mut added = 0usize;
+    for e in arr {
+        let (Some(id), Some(name)) = (e["id"].as_str(), e["name"].as_str()) else {
+            continue;
+        };
+        let etype = e["emote_type"].as_str().unwrap_or("");
+        let set_id = e["emote_set_id"].as_str().unwrap_or("");
+        let owner_id = e["owner_id"].as_str().unwrap_or("");
+        let anim = e["format"]
+            .as_array()
+            .map(|a| a.iter().any(|f| f.as_str().map(|s| s.eq_ignore_ascii_case("animated")).unwrap_or(false)))
+            .unwrap_or(false);
+        let scope = if !channel_id.is_empty() && owner_id == channel_id {
+            "channel"
+        } else if set_id == "0"
+            || etype.eq_ignore_ascii_case("globals")
+            || etype.eq_ignore_ascii_case("smilies")
+        {
+            "global"
+        } else {
+            "unlocked"
+        };
+        owned.insert(name.to_string());
+        *seq = seq.saturating_add(1);
+        map.insert(
+            name.to_string(),
+            ThirdPartyEmote {
+                code: name.to_string(),
+                provider: "Twitch".into(),
+                scope: scope.into(),
+                url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+                animated: anim,
+                zero_width: false,
+                locked: false,
+                order: *seq,
+            },
+        );
+        added += 1;
+    }
+    added
 }
 
 fn ingest_ffz_sets(map: &mut HashMap<String, ThirdPartyEmote>, val: &serde_json::Value, scope: &str, seq: &mut u32) {
@@ -1769,5 +1961,46 @@ mod tests {
         assert_eq!(msg.sender_display, "ViewerTwo");
         assert_eq!(msg.text, "mdrrrrrrrrrrr");
         assert!(msg.is_historical);
+    }
+
+    #[test]
+    fn parses_helix_user_emotes_across_scopes() {
+        let sample = serde_json::json!([
+            {
+                "id": "emotesv2_111",
+                "name": "apolLol",
+                "emote_type": "subscriptions",
+                "emote_set_id": "9991",
+                "owner_id": "44444",
+                "format": ["static", "animated"]
+            },
+            {
+                "id": "emotesv2_222",
+                "name": "chFollowLol",
+                "emote_type": "follower",
+                "emote_set_id": "9992",
+                "owner_id": "12345",
+                "format": ["static"]
+            },
+            {
+                "id": "425618",
+                "name": "LUL",
+                "emote_type": "globals",
+                "emote_set_id": "0",
+                "owner_id": "0",
+                "format": ["static"]
+            }
+        ]);
+        let mut map = HashMap::new();
+        let mut owned = std::collections::HashSet::new();
+        let mut seq = 0u32;
+        let n = ingest_helix_user_emotes(&mut map, &mut owned, &sample, "12345", &mut seq);
+        assert_eq!(n, 3);
+        assert!(owned.contains("apolLol"));
+        assert_eq!(map["apolLol"].scope, "unlocked");
+        assert!(map["apolLol"].animated);
+        assert!(!map["apolLol"].locked);
+        assert_eq!(map["chFollowLol"].scope, "channel");
+        assert_eq!(map["LUL"].scope, "global");
     }
 }

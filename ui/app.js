@@ -2322,8 +2322,28 @@ function isCategoryHidden(gameName) {
   return (state.config?.ui?.hidden_categories || []).some((c) => c.toLowerCase() === low);
 }
 
+function isChannelHidden(channelLogin) {
+  const low = (channelLogin || '').trim().toLowerCase();
+  if (!low) return false;
+  return (state.config?.ui?.hidden_channels || []).some((c) => c.toLowerCase() === low);
+}
+
 function filterHiddenCategoryStreams(list) {
-  return (list || []).filter((s) => !isCategoryHidden(s.game_name));
+  return (list || []).filter((s) => !isCategoryHidden(s.game_name) && !isChannelHidden(s.channel_login));
+}
+
+function refreshViewsAfterHideFilterChange() {
+  renderTopGamesGrid();
+  renderStreamGrid($('homeGrid'), filterHiddenCategoryStreams(state.topStreams));
+  if (state.browseCategory && state.browseStreams) {
+    renderStreamGrid($('browseCatGrid'), state.browseStreams.filter((s) => !isChannelHidden(s.channel_login)));
+  }
+  if (state.view === 'following') renderFollowingPage();
+  if (state.view === 'dashboard') renderHomeDashboardDom();
+  renderSidebarFollows();
+  renderSidebarRecommended();
+  renderSidebarSimilar();
+  if (state.view === 'settings') renderSettingsPane();
 }
 
 async function hideCategoryByName(gameName) {
@@ -2335,12 +2355,7 @@ async function hideCategoryByName(gameName) {
     state.config.ui.hidden_categories = list;
     await persistConfig();
     showToast(t('toast_cat_hidden', { name: clean }));
-    renderTopGamesGrid();
-    renderStreamGrid($('homeGrid'), filterHiddenCategoryStreams(state.topStreams));
-    if (state.view === 'following') renderFollowingPage();
-    renderSidebarRecommended();
-    renderSidebarSimilar();
-    if (state.view === 'settings') renderSettingsPane();
+    refreshViewsAfterHideFilterChange();
   }
 }
 
@@ -2348,11 +2363,39 @@ async function unhideCategoryByName(gameName) {
   const low = (gameName || '').trim().toLowerCase();
   state.config.ui.hidden_categories = (state.config.ui.hidden_categories || []).filter((c) => c.toLowerCase() !== low);
   await persistConfig();
-  renderTopGamesGrid();
-  renderStreamGrid($('homeGrid'), filterHiddenCategoryStreams(state.topStreams));
-  if (state.view === 'following') renderFollowingPage();
-  renderSidebarRecommended();
-  if (state.view === 'settings') renderSettingsPane();
+  refreshViewsAfterHideFilterChange();
+}
+
+function normalizeHiddenChannelLogin(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/^https?:\/\/(?:www\.)?twitch\.tv\//i, '')
+    .split(/[/?#\s]/)[0]
+    .trim()
+    .toLowerCase();
+}
+
+async function hideChannelByLogin(channelLogin, displayName = '') {
+  const clean = normalizeHiddenChannelLogin(channelLogin);
+  if (!clean) return;
+  const list = Array.isArray(state.config.ui.hidden_channels) ? state.config.ui.hidden_channels : [];
+  if (!list.some((c) => c.toLowerCase() === clean)) {
+    list.push(clean);
+    state.config.ui.hidden_channels = list;
+    await persistConfig();
+    showToast(t('toast_ch_hidden', { name: (displayName || clean).trim() }));
+    refreshViewsAfterHideFilterChange();
+  }
+}
+
+async function unhideChannelByLogin(channelLogin) {
+  const low = normalizeHiddenChannelLogin(channelLogin);
+  if (!low) return;
+  state.config.ui.hidden_channels = (state.config.ui.hidden_channels || []).filter((c) => c.toLowerCase() !== low);
+  await persistConfig();
+  showToast(t('toast_ch_restored', { name: low }));
+  refreshViewsAfterHideFilterChange();
 }
 
 async function openBrowseCategory(gameName, boxArtUrl = '') {
@@ -2415,7 +2458,7 @@ async function loadBrowseCategoryStreams() {
     state.browseCatCursor = page.cursor || null;
     state.browseCatHasNext = Boolean(page.has_next && page.cursor);
     state.lastBrowseRefreshAt = Date.now();
-    renderStreamGrid($('browseCatGrid'), state.browseStreams);
+    renderStreamGrid($('browseCatGrid'), state.browseStreams.filter((s) => !isChannelHidden(s.channel_login)));
     updateScrollSentinel('browseCatScrollSentinel', state.browseCatHasNext, false);
   } catch (e) {
     $('browseCatGrid').innerHTML = `<div style="color:var(--danger)">${escapeHtml(t('err_load_prefix', { err: e }))}</div>`;
@@ -2441,7 +2484,8 @@ async function loadMoreBrowseCategoryStreams() {
     state.browseStreams.push(...fresh);
     state.browseCatCursor = page.cursor || null;
     state.browseCatHasNext = Boolean(page.has_next && page.cursor && (page.streams || []).length > 0);
-    if (fresh.length) renderStreamGrid($('browseCatGrid'), fresh, true);
+    const visibleFresh = fresh.filter((s) => !isChannelHidden(s.channel_login));
+    if (visibleFresh.length) renderStreamGrid($('browseCatGrid'), visibleFresh, true);
   } catch (_) {
     state.browseCatHasNext = false;
   } finally {
@@ -3207,7 +3251,7 @@ function buildStreamCardElement(s, container, streamsRef) {
         <button class="thumb-action-btn act-follow" title="${escapeHtml(t('tt_follow'))}">${Icons.heart(12, followed)}</button>
         ${s.is_live ? `<button class="thumb-action-btn act-popout" title="${escapeHtml(t('tt_popout_window'))}">${Icons.externalLink(12)}</button>` : ''}
         <button class="thumb-action-btn act-multi" title="${escapeHtml(t('ms_picker_title'))}">${Icons.plus(12)} Multi</button>
-        ${s.game_name ? `<button class="thumb-action-btn act-hide-cat" data-cat="${escapeHtml(s.game_name)}" title="${escapeHtml(t('tt_hide_category', { cat: s.game_name }))}">${Icons.eyeOff(12)}</button>` : ''}
+        <button type="button" class="thumb-action-btn act-more" title="${escapeHtml(t('tt_card_more'))}">${Icons.moreVertical(13)}</button>
       </div>
       ${uptime ? `<div class="thumb-badge-br"><span class="badge-dark">${uptime}</span></div>` : ''}
     </div>
@@ -3227,11 +3271,11 @@ function buildStreamCardElement(s, container, streamsRef) {
     stopCardHoverPreview();
     openStream(s);
   };
+  card.addEventListener('contextmenu', (e) => {
+    stopCardHoverPreview();
+    showStreamContextMenu(e, s);
+  });
   if (s.is_live) {
-    card.addEventListener('contextmenu', (e) => {
-      stopCardHoverPreview();
-      showStreamContextMenu(e, s);
-    });
     card.addEventListener('auxclick', (e) => {
       if (e.button === 1 && !e.target.closest('.thumb-action-btn')) {
         e.preventDefault();
@@ -3263,11 +3307,11 @@ function buildStreamCardElement(s, container, streamsRef) {
       enterMultiStreamWith(s);
     };
   }
-  const hBtn = card.querySelector('.act-hide-cat');
-  if (hBtn) {
-    hBtn.onclick = (e) => {
-      e.stopPropagation();
-      hideCategoryByName(hBtn.dataset.cat);
+  const moreBtn = card.querySelector('.act-more');
+  if (moreBtn) {
+    moreBtn.onclick = (e) => {
+      stopCardHoverPreview();
+      showStreamContextMenu(e, s, moreBtn);
     };
   }
   return card;
@@ -4703,6 +4747,7 @@ function renderHudSpeedMenu() {
       updateHudSpeedButtonLabel();
       menu.classList.add('hidden');
       $('videoStage')?.classList.remove('hud-pinned');
+      $('videoStage')?._scheduleHudAutoHide?.();
     };
   });
 }
@@ -7997,7 +8042,11 @@ function setPlayerSettingsOpen(open) {
   const stage = $('videoStage');
   if (!menu) return;
   menu.classList.toggle('hidden', !open);
-  if (stage) stage.classList.toggle('hud-pinned', Boolean(open));
+  if (stage) {
+    stage.classList.toggle('hud-pinned', Boolean(open));
+    if (open) stage.classList.remove('hud-idle');
+    else stage._scheduleHudAutoHide?.();
+  }
 }
 
 function renderPlayerSettingsMenu() {
@@ -11199,13 +11248,13 @@ async function renderMsPickerTabContent() {
       }
     }
     renderMsPickerList(
-      (state.msPickerRecStreams || []).filter((s) => msPickerNotInGrid(s) && matchesQ(s)),
+      (state.msPickerRecStreams || []).filter((s) => msPickerNotInGrid(s) && matchesQ(s) && !isChannelHidden(s.channel_login) && !isCategoryHidden(s.game_name)),
       Boolean(state.msPickerRecHasNext && !q)
     );
   } else if (state.msPickerTab === 'browse') {
     if (state.msPickerCatGame) {
       renderMsPickerList(
-        (state.msPickerCatStreams || []).filter((s) => msPickerNotInGrid(s) && matchesQ(s)),
+        (state.msPickerCatStreams || []).filter((s) => msPickerNotInGrid(s) && matchesQ(s) && !isChannelHidden(s.channel_login)),
         Boolean(state.msPickerCatHasNext && !q),
         state.msPickerCatGame
       );
@@ -17013,6 +17062,7 @@ function closeChatAutocomplete() {
   state.chatAc.open = false;
   state.chatAc.items = [];
   state.chatAc.selectedIdx = 0;
+  state.chatAc.mode = '';
   const pop = $('chatAutocomplete');
   if (pop) {
     pop.classList.add('hidden');
@@ -17222,6 +17272,31 @@ function updateChatAutocomplete() {
     }
   }
 
+  // 3) Keep FFZ-style bare Tab autocomplete popup live-filtered if the user keeps typing the same word
+  if (state.chatAc?.open && state.chatAc.mode === 'tab') {
+    const bareMatch = left.match(/(?:^|\s)([a-zA-Z0-9_+\-\u00C0-\u024F]{2,})$/);
+    if (bareMatch) {
+      const tok = bareMatch[1];
+      const tokenStart = caret - tok.length;
+      if (tokenStart === state.chatAc.tokenStart) {
+        let items = getUnlockedEmotesMatching(tok, false, 15);
+        if (!items.length) items = getRecentChatUsersMatching(tok, 10);
+        if (items.length) {
+          state.chatAc = {
+            open: true,
+            items,
+            selectedIdx: 0,
+            tokenStart,
+            tokenEnd: caret,
+            mode: 'tab',
+          };
+          renderChatAutocompletePopup();
+          return;
+        }
+      }
+    }
+  }
+
   closeChatAutocomplete();
 }
 
@@ -17231,61 +17306,55 @@ function handleChatBareTabComplete() {
   const val = getChatInputText();
   const caret = getChatInputCaretOffset();
 
-  // Continue cycling existing Tab completion if cursor didn't move
-  const cyc = state.chatTabCycle;
-  if (cyc && cyc.items.length > 1 && cyc.lastValue === val && cyc.lastCaret === caret) {
-    cyc.idx = (cyc.idx + 1) % cyc.items.length;
-    const item = cyc.items[cyc.idx];
-    const pos = replaceChatInputLogicalRange(cyc.tokenStart, cyc.lastCaret, {
-      text: item.insert,
-      asEmote: item.kind === 'emote',
-      autoLeadSpace: false,
-      autoTrailSpace: true,
-    });
-    cyc.lastValue = getChatInputText();
-    cyc.lastCaret = pos;
-    return true;
-  }
-
   state.chatTabCycle = null;
   const left = val.slice(0, caret);
-  const m = left.match(/(?:^|\s)([@:]?[a-zA-Z0-9_+-]{2,})$/);
+  const m = left.match(/(?:^|\s)([@:]?[a-zA-Z0-9_+\-\u00C0-\u024F]{2,})$/);
   if (!m) return false;
   const tok = m[1];
   const tokenStart = caret - tok.length;
   let items = [];
+  let mode = 'tab';
   if (tok.startsWith('@')) {
-    items = getRecentChatUsersMatching(tok.slice(1), 12);
+    items = getRecentChatUsersMatching(tok.slice(1), 15);
+    mode = 'user';
   } else if (tok.startsWith(':')) {
-    items = getUnlockedEmotesMatching(tok.slice(1), true, 12);
+    items = getUnlockedEmotesMatching(tok.slice(1), true, 15);
+    mode = 'colon';
   } else {
-    // BetterTTV-style bare Tab completion on emotes (prioritizing prefix matches)
-    items = getUnlockedEmotesMatching(tok, false, 12).filter((it) =>
-      it.code.toLowerCase().startsWith(tok.toLowerCase())
-    );
+    // FFZ-style Tab autocomplete: include BOTH prefix AND substring matches (e.g. `lol` -> `LOL`, `apolLol`, `inochiLOL`, etc.)
+    items = getUnlockedEmotesMatching(tok, false, 15);
     if (!items.length) {
-      items = getUnlockedEmotesMatching(tok, false, 8);
+      items = getRecentChatUsersMatching(tok, 10);
     }
   }
   if (!items.length) return false;
 
-  const first = items[0];
-  const pos = replaceChatInputLogicalRange(tokenStart, caret, {
-    text: first.insert,
-    asEmote: first.kind === 'emote',
-    autoLeadSpace: false,
-    autoTrailSpace: true,
-  });
-  state.chatTabCycle = {
-    tokenStart,
-    items,
-    idx: 0,
-    lastValue: getChatInputText(),
-    lastCaret: pos,
-  };
-  if (first.kind === 'emote' || first.kind === 'emoji') {
-    rememberRecentEmote(first.insert);
+  // Single match -> insert immediately (zero extra keypress)
+  if (items.length === 1) {
+    const only = items[0];
+    replaceChatInputLogicalRange(tokenStart, caret, {
+      text: only.insert,
+      asEmote: only.kind === 'emote',
+      autoLeadSpace: false,
+      autoTrailSpace: true,
+    });
+    if (only.kind === 'emote' || only.kind === 'emoji') {
+      rememberRecentEmote(only.insert);
+    }
+    closeChatAutocomplete();
+    return true;
   }
+
+  // Multiple matches -> open FFZ-style dropdown list above chat input (ArrowUp/Down + Tab/Enter/Click to pick!)
+  state.chatAc = {
+    open: true,
+    items,
+    selectedIdx: 0,
+    tokenStart,
+    tokenEnd: caret,
+    mode,
+  };
+  renderChatAutocompletePopup();
   return true;
 }
 
@@ -17582,6 +17651,27 @@ function renderSettingsPane() {
               : `<span class="cs-sub">${escapeHtml(t('set_no_hidden_cats'))}</span>`}
           </div>
         </div>
+      </div>
+
+      <div class="settings-group">
+        ${settingsGroupHead(Icons.eyeOff(14), escapeHtml(t('set_sec_hidden_chs', { n: (c.ui.hidden_channels || []).length })))}
+        <div class="setting-row" style="flex-direction:column;align-items:flex-start;gap:10px">
+          <div class="setting-desc">${escapeHtml(t('set_hidden_chs_desc'))}</div>
+          <div class="cat-hide-search-wrap">
+            <div class="cat-hide-search-row">
+              <input id="hiddenChSearchInput" class="cat-hide-search-input" type="text" placeholder="${escapeHtml(t('set_hidden_chs_ph'))}" autocomplete="off" />
+              <button type="button" id="btnHideChManual" class="btn secondary small">${escapeHtml(t('set_hide_btn'))}</button>
+            </div>
+            <div id="hiddenChSearchResults" class="cat-hide-results hidden"></div>
+          </div>
+          <div class="cs-tag-list" id="hiddenChsTags">
+            ${(c.ui.hidden_channels || []).length
+              ? (c.ui.hidden_channels || [])
+                  .map((ch) => `<span class="cs-tag">${escapeHtml(ch)}<button type="button" data-unhide-ch="${escapeHtml(ch)}" title="${escapeHtml(t('set_restore_btn'))}">×</button></span>`)
+                  .join('')
+              : `<span class="cs-sub">${escapeHtml(t('set_no_hidden_chs'))}</span>`}
+          </div>
+        </div>
       </div>`;
 
     $('setAppLang').onchange = async (e) => {
@@ -17741,6 +17831,80 @@ function renderSettingsPane() {
         const firstBtn = catResBox?.querySelector('[data-cat-hide-row]');
         if (firstBtn) firstBtn.click();
         else if (catInp?.value.trim()) hideCategoryByName(catInp.value.trim());
+      };
+    }
+
+    pane.querySelectorAll('[data-unhide-ch]').forEach((b) => {
+      b.onclick = () => unhideChannelByLogin(b.dataset.unhideCh);
+    });
+    let chSearchTimer = null;
+    const chInp = $('hiddenChSearchInput');
+    const chResBox = $('hiddenChSearchResults');
+    const renderChSearchResults = (channels) => {
+      if (!chResBox) return;
+      if (!channels || !channels.length) {
+        chResBox.classList.add('hidden');
+        chResBox.innerHTML = '';
+        return;
+      }
+      chResBox.classList.remove('hidden');
+      chResBox.innerHTML = channels
+        .map((ch) => {
+          const login = (ch.login || '').toLowerCase();
+          const name = ch.display_name || ch.login || '';
+          const already = isChannelHidden(login);
+          const meta = ch.is_live
+            ? `${t('live_badge')} · ${fmtCompact(ch.viewer_count || 0)}`
+            : `@${login}`;
+          return `<div class="cat-hide-row">
+            ${ch.avatar_url ? `<img class="cat-hide-thumb is-avatar" src="${escapeHtml(ch.avatar_url)}" alt="" />` : '<div class="cat-hide-thumb is-avatar"></div>'}
+            <div class="cat-hide-info">
+              <div class="cat-hide-name">${escapeHtml(name)}</div>
+              <div class="cat-hide-meta">${escapeHtml(meta)}</div>
+            </div>
+            ${already
+              ? `<button type="button" class="btn secondary small" data-ch-unhide-row="${escapeHtml(login)}">${escapeHtml(t('restore_lbl'))}</button>`
+              : `<button type="button" class="btn primary small" data-ch-hide-row="${escapeHtml(login)}" data-ch-hide-name="${escapeHtml(name)}">${escapeHtml(t('hide_lbl'))}</button>`}
+          </div>`;
+        })
+        .join('');
+      chResBox.querySelectorAll('[data-ch-hide-row]').forEach((btn) => {
+        btn.onclick = () => hideChannelByLogin(btn.dataset.chHideRow, btn.dataset.chHideName);
+      });
+      chResBox.querySelectorAll('[data-ch-unhide-row]').forEach((btn) => {
+        btn.onclick = () => unhideChannelByLogin(btn.dataset.chUnhideRow);
+      });
+    };
+    if (chInp) {
+      chInp.oninput = () => {
+        clearTimeout(chSearchTimer);
+        const q = chInp.value.trim();
+        if (q.length < 2) {
+          renderChSearchResults([]);
+          return;
+        }
+        chSearchTimer = setTimeout(async () => {
+          try {
+            const found = await invoke('search_suggestions', { query: q });
+            const onlyChannels = (found || []).filter((it) => it && it.kind !== 'category' && it.login).slice(0, 8);
+            if (chInp.value.trim() === q) renderChSearchResults(onlyChannels);
+          } catch (_) {}
+        }, 220);
+      };
+      chInp.onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const firstBtn = chResBox?.querySelector('[data-ch-hide-row]');
+          if (firstBtn) firstBtn.click();
+          else if (chInp.value.trim()) hideChannelByLogin(chInp.value.trim());
+        }
+      };
+    }
+    if ($('btnHideChManual')) {
+      $('btnHideChManual').onclick = () => {
+        const firstBtn = chResBox?.querySelector('[data-ch-hide-row]');
+        if (firstBtn) firstBtn.click();
+        else if (chInp?.value.trim()) hideChannelByLogin(chInp.value.trim());
       };
     }
   } else if (state.settingsCat === 'adblock') {
@@ -21757,7 +21921,14 @@ async function onSecondTick() {
         state.playbackSpeed = 1.0;
         video.playbackRate = 1.0;
         updateHudSpeedButtonLabel();
-        $('hudSpeedMenu')?.classList.add('hidden');
+        const sm = $('hudSpeedMenu');
+        if (sm && !sm.classList.contains('hidden')) {
+          sm.classList.add('hidden');
+          if ($('playerSettingsMenu')?.classList.contains('hidden')) {
+            $('videoStage')?.classList.remove('hud-pinned');
+            $('videoStage')?._scheduleHudAutoHide?.();
+          }
+        }
       }
 
       // Grey out +30s when already at the safest live edge (or VOD end / Adblock VOD 32s ceiling)
@@ -22136,6 +22307,111 @@ function syncChannelBarLayout() {
   }
 }
 
+const HUD_IDLE_HIDE_MS = 2500;
+
+function attachHudAutoHide(stageEl, opts = {}) {
+  if (!stageEl || stageEl._hudAutoHideBound) return;
+  stageEl._hudAutoHideBound = true;
+  let timer = null;
+  let lastX = null;
+  let lastY = null;
+  let pointerDown = false;
+
+  const canHideNow = () => {
+    if (pointerDown) return false;
+    if (stageEl.classList.contains('hud-pinned')) return false;
+    if (typeof opts.canHide === 'function' && !opts.canHide()) return false;
+    return true;
+  };
+
+  const enterIdle = () => {
+    clearTimeout(timer);
+    timer = null;
+    if (!canHideNow()) {
+      timer = setTimeout(enterIdle, 1000);
+      return;
+    }
+    stageEl.classList.add('hud-idle');
+    if (typeof opts.onHide === 'function') opts.onHide();
+  };
+
+  const scheduleHide = () => {
+    clearTimeout(timer);
+    timer = setTimeout(enterIdle, HUD_IDLE_HIDE_MS);
+  };
+
+  const wake = () => {
+    stageEl.classList.remove('hud-idle');
+    scheduleHide();
+  };
+
+  stageEl._wakeHudAutoHide = wake;
+  stageEl._scheduleHudAutoHide = scheduleHide;
+
+  stageEl.addEventListener(
+    'mousemove',
+    (e) => {
+      // Ignore synthetic mousemove at identical coordinates triggered by cursor:none / pointer-events toggles
+      if (lastX !== null && lastY !== null && Math.abs(e.clientX - lastX) < 2 && Math.abs(e.clientY - lastY) < 2) {
+        return;
+      }
+      lastX = e.clientX;
+      lastY = e.clientY;
+      wake();
+    },
+    { passive: true }
+  );
+
+  stageEl.addEventListener(
+    'mouseenter',
+    (e) => {
+      lastX = e.clientX;
+      lastY = e.clientY;
+      wake();
+    },
+    { passive: true }
+  );
+
+  stageEl.addEventListener(
+    'mousedown',
+    () => {
+      pointerDown = true;
+      wake();
+    },
+    { passive: true }
+  );
+
+  stageEl.addEventListener(
+    'touchstart',
+    () => {
+      wake();
+    },
+    { passive: true }
+  );
+
+  window.addEventListener(
+    'mouseup',
+    () => {
+      if (!pointerDown) return;
+      pointerDown = false;
+      if (stageEl.matches(':hover')) scheduleHide();
+    },
+    { passive: true }
+  );
+
+  stageEl.addEventListener(
+    'mouseleave',
+    () => {
+      clearTimeout(timer);
+      timer = null;
+      lastX = null;
+      lastY = null;
+      stageEl.classList.remove('hud-idle');
+    },
+    { passive: true }
+  );
+}
+
 function initResponsiveLayoutObservers() {
   applyResponsiveSidebar();
   if (!state._respResizeBound) {
@@ -22154,6 +22430,17 @@ function initResponsiveLayoutObservers() {
     state._chBarResizeObs.observe(bar);
   }
   syncChannelBarLayout();
+  attachHudAutoHide($('videoStage'), {
+    canHide: () => {
+      if (state.dvrDragging || state.loupeEnabled) return false;
+      if ($('videoStage')?.querySelector('.pip-ov-card:hover, #statsNerdsOverlay:hover')) return false;
+      return true;
+    },
+    onHide: () => {
+      if (!state.dvrDragging) $('dvrPreviewTooltip')?.classList.add('hidden');
+    },
+  });
+  attachHudAutoHide($('msGrid'));
 }
 
 function bindEvents() {
@@ -22405,7 +22692,149 @@ function bindEvents() {
     return `${escapeHtml(text.slice(0, idx))}<strong>${escapeHtml(text.slice(idx, idx + q.length))}</strong>${escapeHtml(text.slice(idx + q.length))}`;
   };
 
+  const SEARCH_HISTORY_KEY = 'xtraplus_search_history_v1';
+  const SEARCH_HISTORY_MAX = 10;
+
+  const loadSearchHistory = () => {
+    try {
+      const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, SEARCH_HISTORY_MAX) : [];
+    } catch (_) {
+      return [];
+    }
+  };
+
+  const saveSearchHistory = (list) => {
+    try {
+      localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify((list || []).slice(0, SEARCH_HISTORY_MAX)));
+    } catch (_) {}
+  };
+
+  const recordSearchHistory = (entry) => {
+    if (!entry || !entry.type) return;
+    let norm = null;
+    if (entry.type === 'channel' || entry.type === 'goto') {
+      const login = String(entry.login || '').trim().toLowerCase();
+      if (!login) return;
+      norm = {
+        type: 'channel',
+        login,
+        name: String(entry.name || login).trim(),
+        avatar: String(entry.avatar || findKnownAvatar(login) || '').trim(),
+      };
+    } else if (entry.type === 'category') {
+      const name = String(entry.name || '').trim();
+      if (!name) return;
+      norm = {
+        type: 'category',
+        name,
+        avatar: String(entry.avatar || getCategoryMiniBoxArtUrl(name) || '').trim(),
+      };
+    } else if (entry.type === 'search') {
+      const query = String(entry.query || '').trim();
+      if (!query || query.includes('twitch.tv/')) return;
+      norm = { type: 'search', query };
+    }
+    if (!norm) return;
+    const keyOf = (x) =>
+      x.type === 'channel'
+        ? `ch:${(x.login || '').toLowerCase()}`
+        : x.type === 'category'
+          ? `cat:${(x.name || '').toLowerCase()}`
+          : `q:${(x.query || '').toLowerCase()}`;
+    const targetKey = keyOf(norm);
+    const list = loadSearchHistory().filter((it) => keyOf(it) !== targetKey);
+    list.unshift(norm);
+    saveSearchHistory(list);
+  };
+
+  const renderSearchHistoryAc = () => {
+    if (!searchAcEl) return;
+    const list = loadSearchHistory();
+    if (!list.length) {
+      closeSearchAc();
+      return;
+    }
+    searchAcEntries = [];
+    searchAcActiveIdx = -1;
+    let html = `<div class="search-ac-hist-head">
+      <span class="search-ac-hist-title">${Icons.clock(12)}<span>${escapeHtml(t('search_hist_title'))}</span></span>
+      <button type="button" class="search-ac-hist-clear" id="btnSearchHistClear">${escapeHtml(t('search_hist_clear'))}</button>
+    </div>`;
+
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      const idx = searchAcEntries.length;
+      if (it.type === 'channel') {
+        const av = it.avatar || findKnownAvatar(it.login) || '';
+        searchAcEntries.push({ type: 'channel', login: it.login, name: it.name || it.login, avatar: av });
+        html += `<div class="search-ac-item" data-ac-idx="${idx}">
+          ${av ? `<img class="search-ac-avatar" src="${escapeHtml(av)}" alt="" />` : `<div class="search-ac-hist-ico">${Icons.user(14)}</div>`}
+          <div class="search-ac-meta">
+            <div class="search-ac-name">${escapeHtml(it.name || it.login)}</div>
+            <div class="search-ac-sub">${escapeHtml(t('search_ac_ch'))}</div>
+          </div>
+          <button type="button" class="search-ac-hist-del" data-hist-del="${i}" title="${escapeHtml(t('search_hist_rm_tip'))}">${Icons.x(12)}</button>
+        </div>`;
+      } else if (it.type === 'category') {
+        const art = it.avatar || getCategoryMiniBoxArtUrl(it.name) || '';
+        searchAcEntries.push({ type: 'category', name: it.name, avatar: art });
+        html += `<div class="search-ac-item" data-ac-idx="${idx}">
+          ${art ? `<img class="search-ac-avatar cat" src="${escapeHtml(art)}" alt="" onerror="this.remove()" />` : '<div class="search-ac-avatar cat"></div>'}
+          <div class="search-ac-meta">
+            <div class="search-ac-name">${escapeHtml(it.name)}</div>
+            <div class="search-ac-sub">${escapeHtml(t('search_ac_cat'))}</div>
+          </div>
+          <button type="button" class="search-ac-hist-del" data-hist-del="${i}" title="${escapeHtml(t('search_hist_rm_tip'))}">${Icons.x(12)}</button>
+        </div>`;
+      } else {
+        searchAcEntries.push({ type: 'search', query: it.query });
+        html += `<div class="search-ac-item" data-ac-idx="${idx}">
+          <div class="search-ac-hist-ico">${Icons.clock(14)}</div>
+          <div class="search-ac-meta">
+            <div class="search-ac-name">${escapeHtml(it.query)}</div>
+          </div>
+          <button type="button" class="search-ac-hist-del" data-hist-del="${i}" title="${escapeHtml(t('search_hist_rm_tip'))}">${Icons.x(12)}</button>
+        </div>`;
+      }
+    }
+
+    searchAcEl.innerHTML = html;
+    searchAcEl.classList.remove('hidden');
+
+    searchAcEl.querySelector('#btnSearchHistClear')?.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      saveSearchHistory([]);
+      closeSearchAc();
+    });
+
+    searchAcEl.querySelectorAll('[data-hist-del]').forEach((btn) => {
+      btn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const delIdx = Number(btn.dataset.histDel);
+        const cur = loadSearchHistory();
+        if (Number.isFinite(delIdx) && delIdx >= 0 && delIdx < cur.length) {
+          cur.splice(delIdx, 1);
+          saveSearchHistory(cur);
+        }
+        renderSearchHistoryAc();
+      });
+    });
+
+    searchAcEl.querySelectorAll('[data-ac-idx]').forEach((el) => {
+      el.addEventListener('mousedown', (ev) => {
+        if (ev.target.closest('[data-hist-del]')) return;
+        ev.preventDefault();
+        executeSearchAcEntry(Number(el.dataset.acIdx));
+      });
+    });
+  };
+
   const triggerFullSearch = async (q) => {
+    recordSearchHistory({ type: 'search', query: q });
     closeSearchAc();
     $('searchInput').value = q;
     state.lastSearchQuery = q;
@@ -22431,7 +22860,7 @@ function bindEvents() {
     for (const it of items || []) {
       const idx = searchAcEntries.length;
       if (it.kind === 'category') {
-        searchAcEntries.push({ type: 'category', name: it.display_name });
+        searchAcEntries.push({ type: 'category', name: it.display_name, avatar: it.avatar_url || '' });
         html += `<div class="search-ac-item" data-ac-idx="${idx}">
           ${it.avatar_url ? `<img class="search-ac-avatar cat" src="${escapeHtml(it.avatar_url)}" alt="" />` : '<div class="search-ac-avatar cat"></div>'}
           <div class="search-ac-meta">
@@ -22485,6 +22914,7 @@ function bindEvents() {
   const executeSearchAcEntry = (idx) => {
     const entry = searchAcEntries[idx];
     if (!entry) return;
+    recordSearchHistory(entry);
     closeSearchAc();
     if (entry.type === 'channel') {
       if (state.activeStream) {
@@ -22493,7 +22923,7 @@ function bindEvents() {
         openByLogin(entry.login, entry.name, entry.avatar || '');
       }
     } else if (entry.type === 'category') {
-      openBrowseCategory(entry.name);
+      openBrowseCategory(entry.name, entry.avatar || '');
     } else if (entry.type === 'goto') {
       if (state.activeStream) {
         openChannelProfile({ login: entry.login, display_name: entry.login });
@@ -22511,10 +22941,24 @@ function bindEvents() {
     });
   };
 
+  $('searchInput')?.addEventListener('focus', () => {
+    const q = $('searchInput').value.trim();
+    if (!q) renderSearchHistoryAc();
+  });
+
+  $('searchInput')?.addEventListener('click', () => {
+    const q = $('searchInput').value.trim();
+    if (!q && searchAcEl?.classList.contains('hidden')) renderSearchHistoryAc();
+  });
+
   $('searchInput')?.addEventListener('input', () => {
     const q = $('searchInput').value.trim();
     clearTimeout(searchAcTimer);
-    if (!q || q.includes('twitch.tv/')) {
+    if (!q) {
+      renderSearchHistoryAc();
+      return;
+    }
+    if (q.includes('twitch.tv/')) {
       closeSearchAc();
       return;
     }
@@ -22568,6 +23012,7 @@ function bindEvents() {
       }
       const mCh = q.match(/twitch\.tv\/([a-zA-Z0-9_]+)/i);
       if (mCh) {
+        recordSearchHistory({ type: 'channel', login: mCh[1], name: mCh[1] });
         openByLogin(mCh[1], mCh[1]);
         return;
       }
@@ -23182,9 +23627,11 @@ function bindEvents() {
       renderHudSpeedMenu();
       menu.classList.remove('hidden');
       $('videoStage')?.classList.add('hud-pinned');
+      $('videoStage')?.classList.remove('hud-idle');
     } else {
       menu.classList.add('hidden');
       $('videoStage')?.classList.remove('hud-pinned');
+      $('videoStage')?._scheduleHudAutoHide?.();
     }
   });
 
@@ -23919,6 +24366,10 @@ function bindEvents() {
   document.addEventListener('fullscreenchange', () => {
     const isFs = Boolean(document.fullscreenElement);
     $('btnFullscreen').innerHTML = isFs ? Icons.minimize(20) : Icons.maximize(20);
+    if (isFs) {
+      $('videoStage')?._scheduleHudAutoHide?.();
+      $('msGrid')?._scheduleHudAutoHide?.();
+    }
   });
 
   $('btnWatchFollow').onclick = () => state.activeStream && toggleFollow(state.activeStream, state.followingActiveChannel);
@@ -25435,7 +25886,7 @@ function renderHomeDashboardDom() {
         return sec;
       });
     } else if (id === 'followed_clips') {
-      const list = (state.dashTopClips || []).slice(0, 6);
+      const list = (state.dashTopClips || []).filter((cl) => !isChannelHidden(cl.broadcaster_login)).slice(0, 6);
       if (!list.length) continue;
       const sig = `${langKey}|` + list.map((cl) => `${cl.id || cl.slug}:${cl.view_count}`).join(',');
       reuseOrBuild(id, sig, () => {
@@ -26007,40 +26458,99 @@ async function checkForAppUpdates({ manual = false } = {}) {
 // ==================== MULTI-WINDOW STREAM POPOUTS ====================
 function hideStreamContextMenu() {
   const menu = $('streamCtxMenu');
-  if (menu) menu.classList.add('hidden');
+  if (menu) {
+    menu.classList.add('hidden');
+    menu._cardEl?.classList.remove('ctx-open');
+    menu._anchorEl?.classList.remove('ctx-active');
+    menu._cardEl = null;
+    menu._anchorEl = null;
+  }
 }
 
-function showStreamContextMenu(e, stream) {
+function showStreamContextMenu(e, stream, anchorEl = null) {
   if (!stream || !stream.channel_login) return;
   const menu = $('streamCtxMenu');
   if (!menu) return;
   e.preventDefault();
   e.stopPropagation();
 
-  menu.innerHTML = `
-    <button type="button" class="stream-ctx-item" data-act="popout">${Icons.externalLink(14)}<span>${escapeHtml(t('popout_open_menu'))}</span></button>
-    <button type="button" class="stream-ctx-item" data-act="popout-chat">${Icons.chat(14)}<span>${escapeHtml(t('popout_open_menu'))} + Chat</span></button>
-    <button type="button" class="stream-ctx-item" data-act="multi">${Icons.grid(14)}<span>Multi-Stream</span></button>`;
+  if (anchorEl && menu._anchorEl === anchorEl && !menu.classList.contains('hidden')) {
+    hideStreamContextMenu();
+    return;
+  }
+  menu._cardEl?.classList.remove('ctx-open');
+  menu._anchorEl?.classList.remove('ctx-active');
+
+  const cardEl = (anchorEl || e.target)?.closest?.('.stream-card') || null;
+  menu._cardEl = cardEl;
+  menu._anchorEl = anchorEl || null;
+  cardEl?.classList.add('ctx-open');
+  anchorEl?.classList.add('ctx-active');
+
+  const chLabel = stream.channel_name || stream.channel_login;
+  const livePart = stream.is_live
+    ? `<button type="button" class="stream-ctx-item" data-act="popout">${Icons.externalLink(14)}<span>${escapeHtml(t('popout_open_menu'))}</span></button>
+       <button type="button" class="stream-ctx-item" data-act="popout-chat">${Icons.chat(14)}<span>${escapeHtml(t('popout_open_menu'))} + Chat</span></button>
+       <button type="button" class="stream-ctx-item" data-act="multi">${Icons.grid(14)}<span>Multi-Stream</span></button>
+       <div class="stream-ctx-sep"></div>`
+    : '';
+  const hideCatBtn = stream.game_name
+    ? `<button type="button" class="stream-ctx-item is-hide" data-act="hide-cat">${Icons.eyeOff(14)}<span>${escapeHtml(t('ctx_hide_category', { cat: stream.game_name }))}</span></button>`
+    : '';
+
+  menu.innerHTML = `${livePart}
+    <button type="button" class="stream-ctx-item is-hide" data-act="hide-ch">${Icons.eyeOff(14)}<span>${escapeHtml(t('ctx_hide_channel', { name: chLabel }))}</span></button>
+    ${hideCatBtn}`;
 
   menu.classList.remove('hidden');
   const rect = menu.getBoundingClientRect();
-  const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, e.clientX));
-  const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, e.clientY));
+  let rawX = e.clientX;
+  let rawY = e.clientY;
+  if (anchorEl) {
+    const ar = anchorEl.getBoundingClientRect();
+    rawX = ar.right - rect.width;
+    rawY = ar.bottom + 5;
+    if (rawY + rect.height > window.innerHeight - 8) {
+      rawY = ar.top - rect.height - 5;
+    }
+  }
+  const x = Math.max(8, Math.min(window.innerWidth - rect.width - 8, rawX));
+  const y = Math.max(8, Math.min(window.innerHeight - rect.height - 8, rawY));
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
-  menu.querySelector('[data-act="popout"]').onclick = () => {
+  const popBtn = menu.querySelector('[data-act="popout"]');
+  if (popBtn) {
+    popBtn.onclick = () => {
+      hideStreamContextMenu();
+      openStreamInNewWindow(stream, { withChat: false });
+    };
+  }
+  const popChatBtn = menu.querySelector('[data-act="popout-chat"]');
+  if (popChatBtn) {
+    popChatBtn.onclick = () => {
+      hideStreamContextMenu();
+      openStreamInNewWindow(stream, { withChat: true });
+    };
+  }
+  const multiBtn = menu.querySelector('[data-act="multi"]');
+  if (multiBtn) {
+    multiBtn.onclick = () => {
+      hideStreamContextMenu();
+      enterMultiStreamWith(stream);
+    };
+  }
+  menu.querySelector('[data-act="hide-ch"]').onclick = () => {
     hideStreamContextMenu();
-    openStreamInNewWindow(stream, { withChat: false });
+    hideChannelByLogin(stream.channel_login, chLabel);
   };
-  menu.querySelector('[data-act="popout-chat"]').onclick = () => {
-    hideStreamContextMenu();
-    openStreamInNewWindow(stream, { withChat: true });
-  };
-  menu.querySelector('[data-act="multi"]').onclick = () => {
-    hideStreamContextMenu();
-    enterMultiStreamWith(stream);
-  };
+  const hcBtn = menu.querySelector('[data-act="hide-cat"]');
+  if (hcBtn) {
+    hcBtn.onclick = () => {
+      hideStreamContextMenu();
+      hideCategoryByName(stream.game_name);
+    };
+  }
 }
 
 document.addEventListener('click', (e) => {

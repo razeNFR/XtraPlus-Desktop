@@ -259,6 +259,82 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_chat_auth(
+    cfg: &AppConfig,
+    accounts: &[AccountInfo],
+    allow_anonymous: bool,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    if allow_anonymous && cfg.chat.anonymous_mode {
+        return (None, None, None, None);
+    }
+    let Some(acc) = cfg
+        .active_account_id
+        .as_deref()
+        .and_then(|id| accounts.iter().find(|a| a.user_id == id))
+    else {
+        return (None, None, None, None);
+    };
+    if let Some(w) = acc.web_token.as_deref().filter(|s| !s.is_empty()) {
+        return (
+            Some(w.to_string()),
+            Some(xtra_chat::TWITCH_WEB_CLIENT_ID.to_string()),
+            Some(acc.user_id.clone()),
+            Some(acc.login.clone()),
+        );
+    }
+    if let Some(c) = acc.code_token.as_deref().filter(|s| !s.is_empty()) {
+        return (
+            Some(c.to_string()),
+            Some(xtra_chat::TWITCH_DEVICE_AUTH_CLIENT_ID.to_string()),
+            Some(acc.user_id.clone()),
+            Some(acc.login.clone()),
+        );
+    }
+    (None, None, Some(acc.user_id.clone()), Some(acc.login.clone()))
+}
+
+fn log_emotes_loaded_summary(channel_login: &str, emotes: &std::collections::HashMap<String, xtra_chat::ThirdPartyEmote>) {
+    let mut tw_ok = 0usize;
+    let mut tw_unlocked = 0usize;
+    let mut tw_locked = 0usize;
+    let mut stv = 0usize;
+    let mut bttv = 0usize;
+    let mut ffz = 0usize;
+    for e in emotes.values() {
+        match e.provider.as_str() {
+            "Twitch" => {
+                if e.locked {
+                    tw_locked += 1;
+                } else {
+                    tw_ok += 1;
+                    if e.scope == "unlocked" {
+                        tw_unlocked += 1;
+                    }
+                }
+            }
+            "7TV" => stv += 1,
+            "BTTV" => bttv += 1,
+            "FFZ" => ffz += 1,
+            _ => {}
+        }
+    }
+    xtra_core::diag::push(
+        "INFO",
+        "CHAT",
+        "RUST",
+        format!(
+            "[{channel_login}] Émotes chargées: total={} · Twitch={} (perso/sub={} · verrouillées={}) · 7TV={} · BTTV={} · FFZ={}",
+            emotes.len(),
+            tw_ok,
+            tw_unlocked,
+            tw_locked,
+            stv,
+            bttv,
+            ffz
+        ),
+    );
+}
+
 fn apply_account_login(state: &Arc<AppState>, acc: AccountInfo) -> Vec<AccountInfo> {
     let _ = state.storage.upsert_account(&acc);
     let accounts = state.storage.list_accounts().unwrap_or_default();
@@ -652,18 +728,17 @@ async fn dispatch_command(
             let channel_login = req_str(&args, "channel_login")?;
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
-            let active_acc = cfg
-                .active_account_id
-                .as_deref()
-                .and_then(|id| accounts.iter().find(|a| a.user_id == id));
-            let tok = if cfg.chat.anonymous_mode {
-                None
-            } else {
-                active_acc.and_then(|a| a.web_token.clone().or_else(|| a.code_token.clone()))
-            };
-            let emotes = xtra_chat::fetch_third_party_emotes(&channel_id, &channel_login, tok.as_deref())
-                .await
-                .map_err(|e| e.to_string())?;
+            let (tok, cid, uid, _) = resolve_chat_auth(&cfg, &accounts, true);
+            let emotes = xtra_chat::fetch_third_party_emotes(
+                &channel_id,
+                &channel_login,
+                tok.as_deref(),
+                cid.as_deref(),
+                uid.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            log_emotes_loaded_summary(&channel_login, &emotes);
             state.emit("chat-event", &ChatEvent::EmotesLoaded(emotes));
             Ok(Value::Null)
         }
@@ -1273,14 +1348,16 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             }
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
-            let tok = cfg
-                .active_account_id
-                .as_deref()
-                .and_then(|id| accounts.iter().find(|a| a.user_id == id))
-                .and_then(|a| a.web_token.clone().or_else(|| a.code_token.clone()));
+            let (tok, cid, uid, _) = resolve_chat_auth(&cfg, &accounts, false);
             let (badges_res, emotes_res) = tokio::join!(
                 fetch_twitch_badges(&channel_login),
-                fetch_third_party_emotes(&channel_id, &channel_login, tok.as_deref()),
+                fetch_third_party_emotes(
+                    &channel_id,
+                    &channel_login,
+                    tok.as_deref(),
+                    cid.as_deref(),
+                    uid.as_deref(),
+                ),
             );
             to_val(json!({
                 "channel_id": channel_id,
@@ -1315,30 +1392,19 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             }
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
-            let active_acc = cfg
-                .active_account_id
-                .as_deref()
-                .and_then(|id| accounts.iter().find(|a| a.user_id == id));
-
-            let (tok, nick) = if cfg.chat.anonymous_mode {
-                (None, None)
-            } else {
-                match active_acc {
-                    Some(a) => (
-                        a.web_token.clone().or_else(|| a.code_token.clone()),
-                        Some(a.login.clone()),
-                    ),
-                    None => (None, None),
-                }
-            };
+            let (tok, cid, uid, nick) = resolve_chat_auth(&cfg, &accounts, true);
 
             let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
-            let handle = spawn_chat_session(channel_login, channel_id, tok, nick, tx);
+            let ch_log = channel_login.clone();
+            let handle = spawn_chat_session(channel_login, channel_id, tok, cid, uid, nick, tx);
             *state.chat_handle.lock() = Some(handle);
 
             let st = state.clone();
             tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
+                    if let ChatEvent::EmotesLoaded(ref ems) = ev {
+                        log_emotes_loaded_summary(&ch_log, ems);
+                    }
                     st.emit_to("main", "chat-event", &ev);
                 }
             });
@@ -1374,25 +1440,10 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             }
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
-            let active_acc = cfg
-                .active_account_id
-                .as_deref()
-                .and_then(|id| accounts.iter().find(|a| a.user_id == id));
-
-            let (tok, nick) = if cfg.chat.anonymous_mode {
-                (None, None)
-            } else {
-                match active_acc {
-                    Some(a) => (
-                        a.web_token.clone().or_else(|| a.code_token.clone()),
-                        Some(a.login.clone()),
-                    ),
-                    None => (None, None),
-                }
-            };
+            let (tok, cid, uid, nick) = resolve_chat_auth(&cfg, &accounts, true);
 
             let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
-            let handle = spawn_chat_session(channel_login, channel_id, tok, nick, tx);
+            let handle = spawn_chat_session(channel_login, channel_id, tok, cid, uid, nick, tx);
             state.popout_chats.lock().insert(session_id.clone(), handle);
 
             let st = state.clone();
