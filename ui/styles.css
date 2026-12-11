@@ -1348,8 +1348,6 @@ html[data-theme="light"] .codec-chip.miss { color: #b45309; }
 }
 .watch-layout:fullscreen .chat-panel {
   height: 100vh;
-  contain: strict;
-  isolation: isolate;
 }
 .watch-layout:fullscreen .video-stage video {
   transform: translateZ(0);
@@ -3673,8 +3671,6 @@ html[data-theme="light"] .meta-badge.muted {
   display: flex;
   flex-direction: column;
   position: relative;
-  contain: layout style paint;
-  transform: translateZ(0);
 }
 .watch-layout.chat-left .chat-panel {
   border-left: none;
@@ -4425,6 +4421,7 @@ html[data-theme="light"] .meta-badge.muted {
   user-select: text;
   contain: strict;
   will-change: scroll-position;
+  transform: translateZ(0);
 }
 
 .chat-row {

@@ -20,7 +20,7 @@ const state = {
   localFollows: [],
   isPortable: false,
   dataDir: '',
-  version: '0.2.3',
+  version: '0.2.4',
 
   view: 'home',
   langFilter: 'auto',
