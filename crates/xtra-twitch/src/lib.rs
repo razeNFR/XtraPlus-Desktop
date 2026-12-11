@@ -4685,44 +4685,140 @@ impl TwitchClient {
         Ok((recommended, similar))
     }
 
-    /// Creates a Twitch clip via `createClip` GQL mutation and returns the official Twitch clip editor URL.
+    /// Creates a Twitch clip and returns the official Twitch clip editor URL (`https://clips.twitch.tv/{slug}/edit`).
+    /// Tries Helix `POST /helix/clips?broadcaster_id=...` first with paired token+Client-ID, then falls back to GQL `createClip`.
     pub async fn create_clip(
         &self,
         broadcaster_id: &str,
         broadcast_id: &str,
         offset_seconds: f64,
     ) -> Result<String> {
-        let Some((tok, use_android)) = self.mutation_auth() else {
-            return Err(anyhow!("Connectez-vous à votre compte Twitch pour créer un clip."));
-        };
-        let query = r#"
-            mutation CreateClip($input: CreateClipInput!) {
-                createClip(input: $input) {
-                    clip { slug url }
-                    error { code }
-                }
-            }
-        "#;
-        let body = json!({
-            "query": query,
-            "variables": {
-                "input": {
-                    "broadcasterID": broadcaster_id,
-                    "broadcastID": broadcast_id,
-                    "offsetSeconds": offset_seconds.max(0.0)
-                }
-            }
-        });
-        let data = self.gql_post(&body, use_android, Some(tok)).await?;
-        let res = &data["data"]["createClip"];
-        if let Some(slug) = res["clip"]["slug"].as_str().filter(|s| !s.is_empty()) {
-            return Ok(format!("https://clips.twitch.tv/{slug}/edit"));
+        let bid = broadcaster_id.trim();
+        if bid.is_empty() {
+            return Err(anyhow!("CLIP_NO_BROADCASTER"));
         }
-        let code = res["error"]["code"]
-            .as_str()
-            .or_else(|| data["errors"][0]["message"].as_str())
-            .unwrap_or("CLIP_UNAVAILABLE");
-        Err(anyhow!("Impossible de créer le clip ({code})"))
+        let code_tok = self.code_token.as_deref().filter(|s| !s.is_empty());
+        let web_tok = self.web_token.as_deref().filter(|s| !s.is_empty());
+        if code_tok.is_none() && web_tok.is_none() {
+            return Err(anyhow!("CLIP_LOGIN_REQUIRED"));
+        }
+
+        let mut last_err = String::from("CLIP_UNAVAILABLE");
+
+        // 1) Official Twitch Helix POST /helix/clips (most reliable when authenticated via Code TV or Web OAuth)
+        let mut helix_pairs: Vec<(&str, &str)> = Vec::new();
+        if let Some(t) = code_tok {
+            helix_pairs.push((t, DEVICE_AUTH_CLIENT_ID));
+            if self.android_client_id != DEVICE_AUTH_CLIENT_ID {
+                helix_pairs.push((t, &self.android_client_id));
+            }
+        }
+        if let Some(t) = web_tok {
+            helix_pairs.push((t, &self.web_client_id));
+        }
+
+        let helix_url = format!("https://api.twitch.tv/helix/clips?broadcaster_id={bid}");
+        for (tok, cid) in &helix_pairs {
+            match self
+                .http
+                .post(&helix_url)
+                .header("Client-Id", *cid)
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                            let item = &val["data"][0];
+                            if let Some(edit_url) = item["edit_url"].as_str().filter(|s| !s.is_empty()) {
+                                xtra_core::diag::info("APP", format!("[clip] Helix OK ({status}) -> {edit_url}"));
+                                return Ok(edit_url.to_string());
+                            }
+                            if let Some(slug) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                                let edit_url = format!("https://clips.twitch.tv/{slug}/edit");
+                                xtra_core::diag::info("APP", format!("[clip] Helix OK ({status}) -> {edit_url}"));
+                                return Ok(edit_url);
+                            }
+                        }
+                    } else {
+                        let msg = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| v["message"].as_str().map(String::from))
+                            .unwrap_or_else(|| text.chars().take(160).collect());
+                        xtra_core::diag::warn(
+                            "APP",
+                            format!("[clip] Helix HTTP {status} (cid={}) : {msg}", &cid[..cid.len().min(8)]),
+                        );
+                        last_err = format!("Helix {status}: {msg}");
+                    }
+                }
+                Err(e) => {
+                    xtra_core::diag::warn("APP", format!("[clip] Helix réseau: {e}"));
+                    last_err = e.to_string();
+                }
+            }
+        }
+
+        // 2) Fallback: Twitch GQL createClip mutation (requires broadcastID)
+        let st_id = broadcast_id.trim();
+        if !st_id.is_empty() {
+            let query = r#"
+                mutation CreateClip($input: CreateClipInput!) {
+                    createClip(input: $input) {
+                        clip { slug url }
+                        error { code }
+                    }
+                }
+            "#;
+            let mut input_obj = json!({
+                "broadcasterID": bid,
+                "broadcastID": st_id,
+            });
+            if offset_seconds > 1.0 {
+                input_obj["offsetSeconds"] = json!(offset_seconds.round() as i64);
+            }
+            let body = json!({
+                "query": query,
+                "variables": { "input": input_obj }
+            });
+            for (tok, cid) in &helix_pairs {
+                let req = self
+                    .http
+                    .post(GQL_URL)
+                    .header("Client-ID", *cid)
+                    .header("X-Device-Id", Uuid::new_v4().simple().to_string())
+                    .header(header::AUTHORIZATION, format!("OAuth {tok}"))
+                    .json(&body);
+                if let Ok(resp) = req.send().await {
+                    let status = resp.status();
+                    if let Ok(text) = resp.text().await {
+                        if let Ok(data) = serde_json::from_str::<Value>(&text) {
+                            let res = &data["data"]["createClip"];
+                            if let Some(slug) = res["clip"]["slug"].as_str().filter(|s| !s.is_empty()) {
+                                let edit_url = format!("https://clips.twitch.tv/{slug}/edit");
+                                xtra_core::diag::info("APP", format!("[clip] GQL OK -> {edit_url}"));
+                                return Ok(edit_url);
+                            }
+                            if let Some(code) = res["error"]["code"]
+                                .as_str()
+                                .or_else(|| data["errors"][0]["message"].as_str())
+                            {
+                                xtra_core::diag::warn(
+                                    "APP",
+                                    format!("[clip] GQL HTTP {status} (cid={}) : {code}", &cid[..cid.len().min(8)]),
+                                );
+                                last_err = code.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(anyhow!("{last_err}"))
     }
 
     /// Fetches "Les spectateurs de X regardent aussi": uses Twitch's real `personalSections(SIMILAR_SECTION)` first,

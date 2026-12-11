@@ -5,12 +5,15 @@ const {
   BrowserWindow,
   ipcMain,
   protocol,
+  session,
   screen,
   shell,
   clipboard,
   Menu,
+  Tray,
   net,
   nativeTheme,
+  powerSaveBlocker,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -67,6 +70,12 @@ let pipWindow = null;
 let loginWindow = null;
 let activateWindow = null;
 let clipWindow = null;
+let tray = null;
+let powerSaveId = null;
+let minimizeToTray = false;
+let quittingApp = false;
+let trayLabels = { open: 'Ouvrir XtraPlus Desktop', quit: 'Quitter' };
+let windowStateSaveTimer = null;
 
 let pipSession = null;
 const popoutWindows = new Map();
@@ -318,15 +327,187 @@ function connectBackendEvents() {
 }
 
 // ---------------------------------------------------------------------------
+// Window State Persistence, Power Save Blocker & Windows System Tray
+// ---------------------------------------------------------------------------
+function getWindowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function isBoundsVisibleOnAnyDisplay(bounds) {
+  try {
+    const displays = screen.getAllDisplays();
+    return displays.some((d) => {
+      const wa = d.workArea;
+      const overlapX = Math.min(bounds.x + bounds.width, wa.x + wa.width) - Math.max(bounds.x, wa.x);
+      const overlapY = Math.min(bounds.y + bounds.height, wa.y + wa.height) - Math.max(bounds.y, wa.y);
+      return overlapX >= 100 && overlapY >= 60;
+    });
+  } catch (_) {
+    return false;
+  }
+}
+
+function loadWindowState() {
+  try {
+    const raw = fs.readFileSync(getWindowStatePath(), 'utf8');
+    const st = JSON.parse(raw);
+    if (!st || typeof st !== 'object') return null;
+    const width = Math.max(1024, Math.min(7680, Math.round(Number(st.width) || 1440)));
+    const height = Math.max(680, Math.min(4320, Math.round(Number(st.height) || 900)));
+    const maximized = Boolean(st.maximized);
+    if (Number.isFinite(Number(st.x)) && Number.isFinite(Number(st.y))) {
+      const b = { x: Math.round(Number(st.x)), y: Math.round(Number(st.y)), width, height };
+      if (isBoundsVisibleOnAnyDisplay(b)) {
+        return { ...b, maximized };
+      }
+    }
+    return { width, height, maximized };
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveWindowStateNow(win) {
+  if (!win || win.isDestroyed() || SMOKE_TEST) return;
+  try {
+    const normal = typeof win.getNormalBounds === 'function' ? win.getNormalBounds() : win.getBounds();
+    const state = {
+      x: Math.round(normal.x),
+      y: Math.round(normal.y),
+      width: Math.max(1024, Math.round(normal.width)),
+      height: Math.max(680, Math.round(normal.height)),
+      maximized: win.isMaximized(),
+    };
+    fs.writeFileSync(getWindowStatePath(), JSON.stringify(state), 'utf8');
+  } catch (_) {}
+}
+
+function scheduleSaveWindowState(win) {
+  if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
+  windowStateSaveTimer = setTimeout(() => {
+    windowStateSaveTimer = null;
+    saveWindowStateNow(win);
+  }, 250);
+}
+
+function setPowerSaveBlock(active) {
+  if (SMOKE_TEST) return false;
+  const want = Boolean(active);
+  if (want) {
+    if (powerSaveId === null || !powerSaveBlocker.isStarted(powerSaveId)) {
+      powerSaveId = powerSaveBlocker.start('prevent-display-sleep');
+    }
+    return true;
+  }
+  if (powerSaveId !== null) {
+    try {
+      if (powerSaveBlocker.isStarted(powerSaveId)) {
+        powerSaveBlocker.stop(powerSaveId);
+      }
+    } catch (_) {}
+    powerSaveId = null;
+  }
+  return false;
+}
+
+function restoreMainWindowFromTray() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+}
+
+function rebuildTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const menu = Menu.buildFromTemplate([
+    {
+      label: trayLabels.open || 'Ouvrir XtraPlus Desktop',
+      click: () => restoreMainWindowFromTray(),
+    },
+    { type: 'separator' },
+    {
+      label: trayLabels.quit || 'Quitter',
+      click: () => {
+        quittingApp = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function ensureTray() {
+  if (SMOKE_TEST || (tray && !tray.isDestroyed())) {
+    rebuildTrayMenu();
+    return;
+  }
+  if (!fs.existsSync(ICON_PATH)) return;
+  try {
+    tray = new Tray(ICON_PATH);
+    tray.setToolTip('XtraPlus Desktop');
+    tray.on('click', () => restoreMainWindowFromTray());
+    tray.on('double-click', () => restoreMainWindowFromTray());
+    rebuildTrayMenu();
+  } catch (err) {
+    console.error('[electron] Failed to create system tray:', err?.message || err);
+    tray = null;
+  }
+}
+
+function destroyTray() {
+  if (tray) {
+    try {
+      if (!tray.isDestroyed()) tray.destroy();
+    } catch (_) {}
+    tray = null;
+  }
+}
+
+function handleSyncDesktopPrefs(args = {}) {
+  if (typeof args.minimize_to_tray === 'boolean') {
+    minimizeToTray = args.minimize_to_tray;
+  }
+  if (typeof args.tray_open_label === 'string' && args.tray_open_label.trim()) {
+    trayLabels.open = args.tray_open_label.trim();
+  }
+  if (typeof args.tray_quit_label === 'string' && args.tray_quit_label.trim()) {
+    trayLabels.quit = args.tray_quit_label.trim();
+  }
+  if (!SMOKE_TEST) {
+    if (minimizeToTray) {
+      ensureTray();
+    } else {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+        mainWindow.show();
+      }
+      destroyTray();
+    }
+    if (typeof args.launch_on_startup === 'boolean' && app.isPackaged) {
+      try {
+        app.setLoginItemSettings({
+          openAtLogin: args.launch_on_startup,
+          path: process.execPath,
+        });
+      } catch (err) {
+        console.error('[electron] setLoginItemSettings failed:', err?.message || err);
+      }
+    }
+  }
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
 // Native Electron windows (Main, PiP, Twitch Login, Device Activate, Clip)
 // ---------------------------------------------------------------------------
 function createMainWindow() {
   Menu.setApplicationMenu(null);
+  const saved = SMOKE_TEST ? null : loadWindowState();
 
-  mainWindow = new BrowserWindow({
-    title: 'XtraPlus Desktop (Electron)',
-    width: 1440,
-    height: 900,
+  const winOpts = {
+    title: 'XtraPlus Desktop',
+    width: saved?.width || 1440,
+    height: saved?.height || 900,
     minWidth: 1024,
     minHeight: 680,
     backgroundColor: '#0e0e10',
@@ -341,6 +522,42 @@ function createMainWindow() {
       backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
     },
+  };
+  if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+    winOpts.x = saved.x;
+    winOpts.y = saved.y;
+  }
+
+  mainWindow = new BrowserWindow(winOpts);
+  if (saved?.maximized && !SMOKE_TEST) {
+    mainWindow.maximize();
+  }
+
+  mainWindow.on('resize', () => scheduleSaveWindowState(mainWindow));
+  mainWindow.on('move', () => scheduleSaveWindowState(mainWindow));
+  mainWindow.on('maximize', () => scheduleSaveWindowState(mainWindow));
+  mainWindow.on('unmaximize', () => scheduleSaveWindowState(mainWindow));
+
+  mainWindow.on('close', (e) => {
+    saveWindowStateNow(mainWindow);
+    if (minimizeToTray && !quittingApp && !SMOKE_TEST) {
+      e.preventDefault();
+      setPowerSaveBlock(false);
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        try { pipWindow.destroy(); } catch (_) {}
+        pipWindow = null;
+        pipSession = null;
+      }
+      for (const entry of Array.from(popoutWindows.values())) {
+        if (entry.win && !entry.win.isDestroyed()) {
+          try { entry.win.destroy(); } catch (_) {}
+        }
+      }
+      popoutWindows.clear();
+      emitToWindow(mainWindow, 'app-entered-tray', null);
+      ensureTray();
+      mainWindow.hide();
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
@@ -399,6 +616,8 @@ function createMainWindow() {
   });
 
   mainWindow.on('closed', () => {
+    setPowerSaveBlock(false);
+    destroyTray();
     if (pipWindow && !pipWindow.isDestroyed()) {
       pipWindow.destroy();
     }
@@ -524,29 +743,11 @@ async function handleStartCodeLogin() {
 
 async function handleCreateAndOpenClip(args) {
   const editUrl = await callRustRpc('create_clip_url', args);
-  if (clipWindow && !clipWindow.isDestroyed()) {
-    clipWindow.close();
+  if (typeof editUrl === 'string' && editUrl.startsWith('http')) {
+    try { clipboard.writeText(editUrl); } catch (_) {}
+    await shell.openExternal(editUrl);
   }
-  const login = args.channelLogin || args.channel_login || 'Twitch';
-  clipWindow = new BrowserWindow({
-    title: `Créer un clip — ${login}`,
-    width: 1060,
-    height: 760,
-    backgroundColor: '#0e0e10',
-    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
-    autoHideMenuBar: true,
-    webPreferences: {
-      partition: 'persist:twitch-auth',
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  });
-  const ua = getCleanChromeUserAgent(clipWindow);
-  clipWindow.on('closed', () => {
-    clipWindow = null;
-  });
-  clipWindow.loadURL(editUrl, { userAgent: ua }).catch(() => {});
-  return editUrl;
+  return { url: editUrl };
 }
 
 // ---------------------------------------------------------------------------
@@ -731,6 +932,7 @@ function handleOpenStreamPopout(args = {}) {
     with_chat: withChat,
     audio_only: Boolean(args.audio_only ?? args.audioOnly ?? false),
     handoff_from_main: handoffFromMain,
+    fast_handoff: handoffFromMain,
     initial_volume: Number.isFinite(Number(args.volume_percent)) ? Number(args.volume_percent) : null,
     initial_muted: typeof args.muted === 'boolean' ? args.muted : null,
   };
@@ -772,27 +974,18 @@ function handleOpenStreamPopout(args = {}) {
 
   popoutWindows.set(popoutId, { win, session, shown: false });
 
-  // When opening normally (from card/sidebar), show as soon as UI paints.
-  // When handing off from main player, wait until first decoded frame (or 1.8s fallback) so transition has zero black screen!
-  if (!handoffFromMain) {
-    win.once('ready-to-show', () => {
-      const e = popoutWindows.get(popoutId);
-      if (e && !e.shown && !win.isDestroyed()) {
-        e.shown = true;
-        win.show();
-        win.focus();
-      }
-    });
-  } else {
-    setTimeout(() => {
-      const e = popoutWindows.get(popoutId);
-      if (e && !e.shown && !win.isDestroyed()) {
-        e.shown = true;
-        win.show();
-        win.focus();
-      }
-    }, 1800);
-  }
+  // Show popout as soon as UI paints (~150-250ms) so clicking "Fenêtre" feels instantaneous.
+  // Keep a short 700ms safety fallback in case ready-to-show is delayed.
+  const revealPopout = () => {
+    const e = popoutWindows.get(popoutId);
+    if (e && !e.shown && !win.isDestroyed()) {
+      e.shown = true;
+      win.show();
+      win.focus();
+    }
+  };
+  win.once('ready-to-show', revealPopout);
+  setTimeout(revealPopout, 700);
 
   win.on('closed', () => {
     popoutWindows.delete(popoutId);
@@ -905,6 +1098,7 @@ function handlePopoutReturnToMain(args = {}) {
         viewer_count: s.viewer_count || 0,
         started_at: s.started_at || null,
         audio_only: Boolean(args.audio_only ?? s.audio_only ?? false),
+        fast_handoff: true,
       });
       return null;
     }
@@ -1252,6 +1446,9 @@ async function handleDownloadAndInstallUpdate(args = {}) {
 
     // Quit cleanly right after launching the NSIS installer so no files remain locked.
     setTimeout(() => {
+      quittingApp = true;
+      setPowerSaveBlock(false);
+      destroyTray();
       if (pipWindow && !pipWindow.isDestroyed()) {
         try { pipWindow.destroy(); } catch (_) {}
       }
@@ -1367,6 +1564,10 @@ ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
       return handleDownloadAndInstallUpdate(args);
     case 'cancel_app_update_download':
       return handleCancelAppUpdateDownload();
+    case 'set_power_save_block':
+      return setPowerSaveBlock(Boolean(args?.active));
+    case 'sync_desktop_prefs':
+      return handleSyncDesktopPrefs(args || {});
     case 'copy_to_clipboard':
       if (typeof args.text === 'string') {
         clipboard.writeText(args.text);
@@ -1390,6 +1591,9 @@ app.on('second-instance', () => {
 });
 
 app.on('before-quit', () => {
+  quittingApp = true;
+  setPowerSaveBlock(false);
+  destroyTray();
   if (backendPort) {
     callRustRpc('discord_rpc_update', { enabled: false, client_id: '', activity: null }).catch(() => {});
   }
@@ -1397,8 +1601,12 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  stopBackend();
-  app.quit();
+  if (!minimizeToTray || quittingApp || SMOKE_TEST) {
+    setPowerSaveBlock(false);
+    destroyTray();
+    stopBackend();
+    app.quit();
+  }
 });
 
 app.whenReady().then(async () => {
@@ -1413,6 +1621,37 @@ app.whenReady().then(async () => {
     }
     return net.fetch(pathToFileURL(fullPath).toString());
   });
+
+  // Exact XtraPlus Android TvThumbnails.kt parity:
+  // Intercept Twitch's grey-camera placeholder redirect (`302 -> 404_preview` / `404_processing`) on the fly
+  // (zero extra HEAD requests!) so every live/VOD card across the entire app shows the blurred channel logo
+  // immediately and smoothly switches to the real thumbnail as soon as Twitch generates it.
+  const isTwitchPlaceholderUrl = (u) => {
+    const lc = String(u || '').toLowerCase();
+    return lc.includes('404_preview') || lc.includes('404_processing') || lc.includes('/_404/');
+  };
+  session.defaultSession.webRequest.onBeforeRequest(
+    { urls: ['https://static-cdn.jtvnw.net/*'] },
+    (details, callback) => {
+      if (isTwitchPlaceholderUrl(details.url)) {
+        return callback({ cancel: true });
+      }
+      callback({});
+    }
+  );
+  session.defaultSession.webRequest.onHeadersReceived(
+    { urls: ['https://static-cdn.jtvnw.net/previews-ttv/live_user_*'] },
+    (details, callback) => {
+      if (details.statusCode >= 300 && details.statusCode < 400 && details.responseHeaders) {
+        for (const [k, vals] of Object.entries(details.responseHeaders)) {
+          if (k.toLowerCase() === 'location' && Array.isArray(vals) && vals.some((v) => isTwitchPlaceholderUrl(v))) {
+            return callback({ cancel: true });
+          }
+        }
+      }
+      callback({});
+    }
+  );
 
   try {
     const info = await startBackend();

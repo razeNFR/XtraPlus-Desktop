@@ -436,6 +436,7 @@
                 <button id="btnWatchMini" class="video-top-btn top-left" data-i18n-title="tt_mini" title="Réduire en Mini-Lecteur"></button>
                 <button id="btnStopStream" class="video-top-btn top-right danger-hover" data-i18n-title="tt_close_player" title="Fermer le lecteur"></button>
                 <div id="adblockOverlayPill" class="adblock-overlay-pill hidden"></div>
+                <button id="sleepTimerBadge" type="button" class="sleep-timer-pill hidden"></button>
                 <div id="videoVolOsd" class="video-vol-osd hidden"></div>
                 <canvas id="videoLoupeCanvas" class="video-loupe-canvas hidden" width="184" height="184"></canvas>
                 <!-- Floating Overlay PiP Streams (1-2 draggable/resizable streams over main player, XtraPlus style!) -->
@@ -532,9 +533,11 @@
                     <div class="channel-name-row">
                       <span id="watchStreamerName" class="channel-name">—</span>
                       <span id="watchCollabInline" class="ch-collab-inline hidden"></span>
-                      <button id="btnWatchFollow" class="ch-icon-btn" data-i18n-title="tt_follow" title="Follow channel"></button>
-                      <button id="btnWatchBell" class="ch-icon-btn" data-i18n-title="tt_bell_off" title="Enable live notifications"></button>
-                      <button id="btnWatchFavorite" class="ch-icon-btn" data-i18n-title="tt_fav_pin" title="Pin as favorite"></button>
+                      <div class="ch-icon-group">
+                        <button id="btnWatchFollow" class="ch-icon-btn" data-i18n-title="tt_follow" title="Follow channel"></button>
+                        <button id="btnWatchBell" class="ch-icon-btn" data-i18n-title="tt_bell_off" title="Enable live notifications"></button>
+                        <button id="btnWatchFavorite" class="ch-icon-btn" data-i18n-title="tt_fav_pin" title="Pin as favorite"></button>
+                      </div>
                     </div>
                     <div id="watchTitle" class="channel-title">—</div>
                     <div class="channel-sub-links">
@@ -590,17 +593,19 @@
 
             <!-- Live Chat Panel (Twitch-accurate layout: Pinned, Polls/Predictions, Real Badges, Roomstate, Slow-mode bar, Points & Bits footer!) -->
             <aside id="chatPanel" class="chat-panel">
-              <div class="chat-header">
+              <div id="chatHeader" class="chat-header">
                 <button id="btnChatCollapse" class="icon-btn small" data-i18n-title="tt_hide_chat" title="Masquer le chat"></button>
                 <div class="chat-header-center">
                   <span id="chatStatusDot" class="status-dot"></span>
                   <span id="chatHeaderTitle" class="chat-title" data-i18n="chat_title">Chat du stream</span>
                   <span id="chatReplayBadge" class="chat-replay-badge hidden">VOD</span>
+                  <button id="chatSharedHeaderBtn" type="button" class="chat-shared-hdr-btn hidden"></button>
                 </div>
                 <div class="chat-header-actions">
                   <button id="btnChatSideSwap" class="icon-btn small" data-i18n-title="tt_swap_chat" title="Inverser côté gauche / droite"></button>
                 </div>
               </div>
+              <div id="chatSharedPopover" class="ch-collab-popover hidden"></div>
 
               <!-- Quick Chat Channel Switcher Pills (visible whenever PiP overlays or Multi-Stream are active!) -->
               <div id="chatSourceSwitcher" class="chat-source-switcher hidden"></div>
@@ -857,7 +862,7 @@
         <div class="modal-body ms-picker-body">
           <div class="ms-picker-bar">
             <div class="segmented" id="msPickerTabs">
-              <button type="button" data-ptab="together" class="seg-btn hidden" id="msPickerTabTogether">Ensemble</button>
+              <button type="button" data-ptab="together" class="seg-btn hidden" id="msPickerTabTogether" data-i18n="together_tab">Ensemble</button>
               <button type="button" data-ptab="followed" class="seg-btn active" data-i18n="nav_following">Suivis</button>
               <button type="button" data-ptab="recommended" class="seg-btn" data-i18n="sort_relevance">Recommandés</button>
               <button type="button" data-ptab="browse" class="seg-btn" data-i18n="nav_browse">Parcourir</button>
@@ -938,6 +943,23 @@
             <button type="button" id="btnAppUpdateNow" class="btn primary small"></button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Keyboard Shortcuts Quick Modal -->
+    <div id="shortcutsModal" class="modal-backdrop hidden">
+      <div class="modal-card" style="max-width:560px;max-height:84vh">
+        <div class="modal-header ms-picker-head">
+          <div class="ms-picker-head-l">
+            <span id="shortcutsHeadIco" class="ms-picker-head-ico"></span>
+            <div class="ms-picker-head-txt">
+              <h3 data-i18n="kbd_title">Raccourcis clavier</h3>
+              <div class="ms-picker-sub" data-i18n="kbd_sub">Commandes rapides du lecteur et de la navigation.</div>
+            </div>
+          </div>
+          <button id="btnCloseShortcuts" class="icon-btn small" type="button"></button>
+        </div>
+        <div id="shortcutsModalBody" class="modal-body" style="overflow-y:auto"></div>
       </div>
     </div>
 

@@ -917,28 +917,30 @@ async fn dispatch_command(
         }
 
         "create_clip_url" | "create_and_open_clip" => {
-            let broadcaster_id = opt_str(&args, "broadcaster_id").unwrap_or_default();
-            let broadcast_id = opt_str(&args, "broadcast_id").unwrap_or_default();
+            let mut broadcaster_id = opt_str(&args, "broadcaster_id").unwrap_or_default();
+            let mut broadcast_id = opt_str(&args, "broadcast_id").unwrap_or_default();
             let channel_login = opt_str(&args, "channel_login").unwrap_or_default();
             let offset_seconds = opt_f64(&args, "offset_seconds").unwrap_or(0.0);
             let twitch = state.twitch.read().clone();
-            let edit_url = if !broadcaster_id.trim().is_empty() && !broadcast_id.trim().is_empty() {
-                match twitch
-                    .create_clip(&broadcaster_id, &broadcast_id, offset_seconds)
-                    .await
-                {
-                    Ok(u) => u,
-                    Err(e) => {
-                        xtra_core::diag::warn(
-                            "APP",
-                            format!("[clip] createClip GQL échoué ({e}) -> ouverture page Twitch"),
-                        );
-                        format!("https://www.twitch.tv/{}", channel_login.trim().to_lowercase())
+            if (broadcaster_id.trim().is_empty() || broadcast_id.trim().is_empty())
+                && !channel_login.trim().is_empty()
+            {
+                if let Ok(Some(live)) = twitch.fetch_channel_live_status(&channel_login).await {
+                    if broadcaster_id.trim().is_empty() {
+                        broadcaster_id = live.channel_id;
+                    }
+                    if broadcast_id.trim().is_empty() {
+                        broadcast_id = live.stream_id;
                     }
                 }
-            } else {
-                format!("https://www.twitch.tv/{}", channel_login.trim().to_lowercase())
-            };
+            }
+            if broadcaster_id.trim().is_empty() {
+                return Err("CLIP_STREAM_OFFLINE".into());
+            }
+            let edit_url = twitch
+                .create_clip(&broadcaster_id, &broadcast_id, offset_seconds)
+                .await
+                .map_err(|e| e.to_string())?;
             to_val(edit_url)
         }
 

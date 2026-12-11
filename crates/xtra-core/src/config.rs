@@ -244,6 +244,14 @@ fn default_buffer_preset() -> String {
     "default".to_string()
 }
 
+fn default_ms_quality_profile() -> String {
+    "auto".to_string()
+}
+
+fn default_ms_custom_caps() -> [u32; 5] {
+    [0, 720, 720, 480, 480]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerConfig {
     pub hwdec: HwDecMode,
@@ -298,6 +306,15 @@ pub struct PlayerConfig {
     /// Last manually selected video quality (used when `default_quality == "remember"`)
     #[serde(default)]
     pub last_selected_quality: String,
+    /// Enhanced video sharpness (routes video through Chromium's GPU compositor scaler instead of soft Windows MPO bilinear downscaling; OFF by default)
+    #[serde(default)]
+    pub enhanced_sharpness: bool,
+    /// Multi-Stream quality profile: "auto" (PC default) | "potato" | "low" | "medium" | "balanced" | "high" | "max" | "custom"
+    #[serde(default = "default_ms_quality_profile")]
+    pub multistream_quality_profile: String,
+    /// Custom Multi-Stream max heights for [2, 3, 4, 5, 6] streams (0 = Max, 72030 = 720p30)
+    #[serde(default = "default_ms_custom_caps")]
+    pub multistream_custom_caps: [u32; 5],
 }
 
 impl Default for PlayerConfig {
@@ -334,6 +351,9 @@ impl Default for PlayerConfig {
             adaptive_speed_min: default_adaptive_speed_min(),
             buffer_preset: default_buffer_preset(),
             last_selected_quality: String::new(),
+            enhanced_sharpness: false,
+            multistream_quality_profile: default_ms_quality_profile(),
+            multistream_custom_caps: default_ms_custom_caps(),
         }
     }
 }
@@ -364,7 +384,11 @@ pub struct ChatConfig {
     pub delay_seconds: u8,
     pub max_messages: usize,
     pub auto_claim_channel_points: bool,
+    #[serde(default)]
     pub auto_claim_drops: bool,
+    /// Opt-in automatic Twitch Drops claiming (OFF by default for both new and migrated configs)
+    #[serde(default)]
+    pub auto_claim_drops_enabled: bool,
     pub show_polls_predictions: bool,
     #[serde(default = "default_true")]
     pub show_pinned_messages: bool,
@@ -456,7 +480,8 @@ impl Default for ChatConfig {
             delay_seconds: 5,
             max_messages: 600,
             auto_claim_channel_points: true,
-            auto_claim_drops: true,
+            auto_claim_drops: false,
+            auto_claim_drops_enabled: false,
             show_polls_predictions: true,
             show_pinned_messages: true,
             auto_switch_raids: false,
@@ -556,6 +581,15 @@ pub struct UiConfig {
     pub sidebar_show_streaks_hype: bool,
     #[serde(default)]
     pub hidden_nav_tabs: Vec<String>,
+    /// Minimize main window to Windows system tray on close (`X`) — stops all playback and keeps only live notifications active (OFF by default)
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Automatically launch XtraPlus Desktop when Windows starts (OFF by default)
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    /// Suppress Windows live notifications while watching a stream in fullscreen (OFF by default)
+    #[serde(default)]
+    pub dnd_fullscreen_notifs: bool,
 }
 
 fn default_custom_accent_hex() -> String {
@@ -603,6 +637,9 @@ impl Default for UiConfig {
             home_rows: default_home_rows(),
             sidebar_show_streaks_hype: true,
             hidden_nav_tabs: Vec::new(),
+            minimize_to_tray: false,
+            launch_on_startup: false,
+            dnd_fullscreen_notifs: false,
         }
     }
 }
@@ -992,6 +1029,13 @@ mod tests {
         assert_eq!(cfg.player.buffer_preset, "default");
         assert_eq!(cfg.player.default_quality, "best");
         assert!(cfg.player.last_selected_quality.is_empty());
+        assert!(!cfg.player.enhanced_sharpness);
+        assert_eq!(cfg.player.multistream_quality_profile, "auto");
+        assert_eq!(cfg.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
+        assert!(!cfg.chat.auto_claim_drops_enabled);
+        assert!(!cfg.ui.minimize_to_tray);
+        assert!(!cfg.ui.launch_on_startup);
+        assert!(!cfg.ui.dnd_fullscreen_notifs);
         assert!(!cfg.discord_rpc.enabled);
         assert_eq!(cfg.discord_rpc.activity_type, 3);
     }
@@ -1002,22 +1046,38 @@ mod tests {
         let ui = val.get_mut("ui").and_then(|v| v.as_object_mut()).expect("ui obj");
         ui.remove("debug_logs_enabled");
         ui.remove("auto_check_updates");
+        ui.remove("minimize_to_tray");
+        ui.remove("launch_on_startup");
+        ui.remove("dnd_fullscreen_notifs");
         if let Some(p) = val.get_mut("player").and_then(|v| v.as_object_mut()) {
             p.remove("adaptive_live_speed");
             p.remove("adaptive_speed_max");
             p.remove("adaptive_speed_min");
             p.remove("buffer_preset");
             p.remove("last_selected_quality");
+            p.remove("enhanced_sharpness");
+            p.remove("multistream_quality_profile");
+            p.remove("multistream_custom_caps");
+        }
+        if let Some(c) = val.get_mut("chat").and_then(|v| v.as_object_mut()) {
+            c.remove("auto_claim_drops_enabled");
         }
         val.as_object_mut().expect("root obj").remove("discord_rpc");
         let parsed: AppConfig = serde_json::from_value(val).expect("deserialize");
         assert!(!parsed.ui.debug_logs_enabled);
         assert!(parsed.ui.auto_check_updates);
+        assert!(!parsed.ui.minimize_to_tray);
+        assert!(!parsed.ui.launch_on_startup);
+        assert!(!parsed.ui.dnd_fullscreen_notifs);
         assert!(!parsed.player.adaptive_live_speed);
         assert!((parsed.player.adaptive_speed_max - 1.03).abs() < 1e-6);
         assert!((parsed.player.adaptive_speed_min - 0.97).abs() < 1e-6);
         assert_eq!(parsed.player.buffer_preset, "default");
         assert!(parsed.player.last_selected_quality.is_empty());
+        assert!(!parsed.player.enhanced_sharpness);
+        assert_eq!(parsed.player.multistream_quality_profile, "auto");
+        assert_eq!(parsed.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
+        assert!(!parsed.chat.auto_claim_drops_enabled);
         assert!(!parsed.discord_rpc.enabled);
     }
 }
