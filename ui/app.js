@@ -118,6 +118,9 @@ const state = {
   adBadgeState: null,
   liveVodActive: false,
   liveVodManualRewind: false,
+  borderlessFullscreen: false,
+  _nativeFsPendingUntil: 0,
+  compatRenderActiveAtBoot: false,
   audioOnlyMode: false,
   cachedVideoLevels: [],
   pendingVideoTargetHeight: null,
@@ -329,6 +332,9 @@ const state = {
   statsLogFilter: 'ALL',
   dashboard: null,
   settingsCat: 'general',
+  settingsSub: { general: 'appearance', player: 'video', chat: 'display' },
+  settingsSearch: '',
+  settingsFlashKey: '',
   activeCodeLogin: null,
   diagEntries: [],
   diagLastId: 0,
@@ -840,6 +846,7 @@ function startPerfFrameMonitor() {
 function mountStaticIcons() {
   $('btnToggleSidebar').innerHTML = Icons.menu(17);
   $('searchIconSlot').innerHTML = Icons.search(15);
+  if ($('settingsSearchIco')) $('settingsSearchIco').innerHTML = Icons.search(14);
   if ($('topUpdateIcon')) $('topUpdateIcon').innerHTML = Icons.download(13);
   if ($('appUpdateHeadIco')) $('appUpdateHeadIco').innerHTML = Icons.download(18);
   if ($('btnCloseAppUpdate')) $('btnCloseAppUpdate').innerHTML = Icons.x(15);
@@ -893,8 +900,8 @@ function mountStaticIcons() {
   if ($('btnMiniAudioPlay')) $('btnMiniAudioPlay').innerHTML = Icons.pause(13);
   $('btnChatQuickSettings').innerHTML = Icons.settings(16);
   $('btnChatSideSwap').innerHTML = Icons.swap(14);
-  $('btnChatCollapse').innerHTML = Icons.collapseRight(16);
-  $('btnChatExpandFloat').innerHTML = Icons.collapseLeft(25, 2.5);
+  $('btnChatCollapse').innerHTML = IS_POPOUT_WINDOW ? Icons.collapseLeft(15) : Icons.collapseRight(16);
+  $('btnChatExpandFloat').innerHTML = IS_POPOUT_WINDOW ? Icons.collapseRight(22, 2.2) : Icons.collapseLeft(25, 2.5);
   $('btnCancelReply').innerHTML = Icons.x(13);
   $('btnEmotePicker').innerHTML = Icons.smile(17);
   if ($('epBrandMark')) $('epBrandMark').innerHTML = '<img src="icon.png" class="ep-brand-img" alt="XtraPlus" />';
@@ -1044,12 +1051,91 @@ function renderMainNav() {
   });
 }
 
+function getSettingsSubtabs(cat) {
+  if (cat === 'general') {
+    return [
+      { id: 'appearance', label: t('set_sub_appearance'), icon: Icons.sun(14) },
+      { id: 'sidebar', label: t('set_sub_sidebar_notifs'), icon: Icons.bell(14) },
+      { id: 'hidden', label: t('set_sub_hidden'), icon: Icons.eyeOff(14) },
+    ];
+  }
+  if (cat === 'player') {
+    return [
+      { id: 'video', label: t('set_sub_video'), icon: Icons.tv(14) },
+      { id: 'audio', label: t('set_sub_audio'), icon: Icons.volume(14) },
+      { id: 'hud', label: t('set_sub_hud'), icon: Icons.sliders(14) },
+      { id: 'advanced', label: t('set_sub_advanced'), icon: Icons.zap(14) },
+      { id: 'shortcuts', label: t('set_sub_shortcuts'), icon: Icons.keyboard(14) },
+    ];
+  }
+  if (cat === 'chat') {
+    return [
+      { id: 'display', label: t('set_sub_chat_display'), icon: Icons.chat(14) },
+      { id: 'behavior', label: t('set_sub_chat_behavior'), icon: Icons.eye(14) },
+      { id: 'filters', label: t('set_sub_chat_filters'), icon: Icons.shield(14) },
+    ];
+  }
+  return [];
+}
+
+function renderSettingsSubtabsHtml(cat) {
+  const list = getSettingsSubtabs(cat);
+  if (!list.length) return '';
+  const cur = state.settingsSub?.[cat] || list[0].id;
+  return `<div class="settings-subtabs" role="tablist">
+    ${list
+      .map(
+        (st) => `<button type="button" class="settings-subtab ${cur === st.id ? 'active' : ''}" data-set-sub="${st.id}">
+          ${st.icon}<span>${escapeHtml(st.label)}</span>
+        </button>`
+      )
+      .join('')}
+  </div>`;
+}
+
+function clearSettingsSearchUi() {
+  state.settingsSearch = '';
+  const inp = $('settingsSearchInput');
+  if (inp) inp.value = '';
+  $('btnSettingsSearchClear')?.classList.add('hidden');
+}
+
+function bindSettingsSearchBoxOnce() {
+  const inp = $('settingsSearchInput');
+  const clearBtn = $('btnSettingsSearchClear');
+  if (!inp || inp._xtraBound) return;
+  inp._xtraBound = true;
+  inp.addEventListener('input', () => {
+    state.settingsSearch = inp.value;
+    clearBtn?.classList.toggle('hidden', !inp.value.trim());
+    renderSettingsNav();
+    renderSettingsPane();
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && inp.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearSettingsSearchUi();
+      renderSettingsNav();
+      renderSettingsPane();
+    }
+  });
+  clearBtn?.addEventListener('click', () => {
+    clearSettingsSearchUi();
+    renderSettingsNav();
+    renderSettingsPane();
+    inp.focus();
+  });
+}
+
 function renderSettingsNav() {
+  bindSettingsSearchBoxOnce();
+  const hasQuery = Boolean(state.settingsSearch && state.settingsSearch.trim());
   const cats = [
-    { id: 'general', label: t('set_cat_general'), icon: Icons.sliders(15) },
+    { id: 'general', label: t('set_cat_general'), icon: Icons.sliders(15), count: 3 },
     { id: 'adblock', label: t('set_cat_adblock'), icon: Icons.shield(15) },
-    { id: 'player', label: t('set_cat_player'), icon: Icons.tv(15) },
-    { id: 'chat', label: t('set_cat_chat'), icon: Icons.chat(15) },
+    { id: 'player', label: t('set_cat_player'), icon: Icons.tv(15), count: 5 },
+    { id: 'chat', label: t('set_cat_chat'), icon: Icons.chat(15), count: 3 },
     { id: 'discord', label: t('set_cat_discord'), icon: Icons.socialDiscord(15) },
     { id: 'accounts', label: t('set_cat_accounts'), icon: Icons.key(15) },
     { id: 'system', label: t('set_cat_system'), icon: Icons.hardDrive(15) },
@@ -1057,13 +1143,16 @@ function renderSettingsNav() {
   ];
   $('settingsNav').innerHTML = cats
     .map(
-      (c) => `<button class="settings-nav-item ${state.settingsCat === c.id ? 'active' : ''}" data-cat="${c.id}">
-        ${c.icon}<span>${c.label}</span>
+      (c) => `<button class="settings-nav-item ${!hasQuery && state.settingsCat === c.id ? 'active' : ''}" data-cat="${c.id}">
+        <span class="settings-nav-item-l">${c.icon}<span>${c.label}</span></span>
+        ${c.count ? `<span class="settings-nav-count">${c.count}</span>` : ''}
       </button>`
     )
     .join('');
   $('settingsNav').querySelectorAll('.settings-nav-item').forEach((btn) => {
     btn.onclick = () => {
+      clearSettingsSearchUi();
+      state.settingsFlashKey = '';
       state.settingsCat = btn.dataset.cat;
       renderSettingsNav();
       renderSettingsPane();
@@ -1071,8 +1160,13 @@ function renderSettingsNav() {
   });
 }
 
-function openSettingsAt(cat) {
+function openSettingsAt(cat, sub = '') {
+  clearSettingsSearchUi();
+  state.settingsFlashKey = '';
   state.settingsCat = cat;
+  if (sub && state.settingsSub && Object.prototype.hasOwnProperty.call(state.settingsSub, cat)) {
+    state.settingsSub[cat] = sub;
+  }
   navigate('settings');
   renderSettingsNav();
   renderSettingsPane();
@@ -1125,6 +1219,7 @@ function syncDesktopPrefs() {
   invoke('sync_desktop_prefs', {
     minimize_to_tray: Boolean(ui.minimize_to_tray),
     launch_on_startup: Boolean(ui.launch_on_startup),
+    compat_video_render: Boolean(state.config?.player?.compat_video_render),
     tray_open_label: t('tray_open'),
     tray_quit_label: t('tray_quit'),
   }).catch(() => {});
@@ -1622,6 +1717,7 @@ function detectWebViewCodecs() {
     (async () => {
       try {
         const d = await invoke('get_electron_diag');
+        state.compatRenderActiveAtBoot = Boolean(d?.compatVideoRender);
         const gf = d?.gpuFeatures || {};
         const glRenderer = d?.auxAttributes?.glRenderer || '';
         let h264Hw = '?';
@@ -1644,7 +1740,7 @@ function detectWebViewCodecs() {
         }
         diagLog(
           'APP',
-          `Electron ${d?.electron || ''} (Chromium ${d?.chrome || ''}) · video_decode=${gf.video_decode || '?'} · gpu_compositing=${gf.gpu_compositing || '?'} · H.264=${h264Hw} · HEVC=${hevcHw}${glRenderer ? ` · ${glRenderer}` : ''}`,
+          `Electron ${d?.electron || ''} (Chromium ${d?.chrome || ''}) · video_decode=${gf.video_decode || '?'} · gpu_compositing=${gf.gpu_compositing || '?'} · H.264=${h264Hw} · HEVC=${hevcHw}${d?.compatVideoRender ? ' · compatRender=ON' : ''}${glRenderer ? ` · ${glRenderer}` : ''}`,
           'INFO'
         );
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -1868,8 +1964,8 @@ function attachCardHoverPreview(card, spec) {
 function navigate(view) {
   stopCardHoverPreview();
   $('watchAdblockPopover')?.classList.add('hidden');
-  if (view !== 'watch' && document.fullscreenElement) {
-    document.exitFullscreen().catch(() => {});
+  if (view !== 'watch' && isAppFullscreen()) {
+    exitAppFullscreen();
   }
   if (state.view === 'watch' && view !== 'watch' && state.popoutParkedChannel && !state.hls) {
     hidePopoutStagePlaceholder();
@@ -2665,7 +2761,7 @@ async function loadFollowedLive() {
     } else {
       const localNotifs = new Set((state.config?.ui?.notified_channels || []).map((l) => l.toLowerCase()));
       const globalOn = state.config?.ui?.live_notifications_enabled !== false;
-      const dndBlocked = Boolean(state.config?.ui?.dnd_fullscreen_notifs && document.fullscreenElement);
+      const dndBlocked = Boolean(state.config?.ui?.dnd_fullscreen_notifs && isAppFullscreen());
       for (const s of freshLive) {
         const key = s.stream_id || s.channel_login.toLowerCase();
         if (!state.seenLiveStreamIds.has(key)) {
@@ -7743,8 +7839,8 @@ async function restoreLastMultiStream() {
 
 function stopMainPlayer() {
   flushVodProgressNow();
-  if (document.fullscreenElement) {
-    document.exitFullscreen().catch(() => {});
+  if (isAppFullscreen()) {
+    exitAppFullscreen();
   }
   $('watchAdblockPopover')?.classList.add('hidden');
   window.exitExternalPip?.(false);
@@ -8005,8 +8101,7 @@ function renderWatchAdblockPopover() {
   $('btnAbPopManageProxies').onclick = (e) => {
     e.stopPropagation();
     pop.classList.add('hidden');
-    state.settingsCat = 'adblock';
-    navigate('settings');
+    openSettingsAt('adblock');
   };
 }
 
@@ -14987,11 +15082,17 @@ function applyChatPlacement() {
   applyChatVisualOptions();
 
   const isLeft = pos === 'Left';
-  $('btnChatCollapse').innerHTML = isLeft ? Icons.collapseLeft(15) : Icons.collapseRight(15);
+  // In detached popout windows, opening chat EXPANDS the window outward (+340px) and closing SHRINKS it back (-340px),
+  // so arrows point in the real physical expand/collapse direction (inverted vs main fixed-width window).
+  $('btnChatCollapse').innerHTML = IS_POPOUT_WINDOW
+    ? (isLeft ? Icons.collapseRight(15) : Icons.collapseLeft(15))
+    : (isLeft ? Icons.collapseLeft(15) : Icons.collapseRight(15));
   const floatBtn = $('btnChatExpandFloat');
   if (floatBtn) {
     floatBtn.classList.toggle('hidden', pos !== 'Hidden');
-    floatBtn.innerHTML = isLeft ? Icons.collapseRight(25, 2.5) : Icons.collapseLeft(25, 2.5);
+    floatBtn.innerHTML = IS_POPOUT_WINDOW
+      ? (isLeft ? Icons.collapseLeft(22, 2.2) : Icons.collapseRight(22, 2.2))
+      : (isLeft ? Icons.collapseRight(25, 2.5) : Icons.collapseLeft(25, 2.5));
   }
   const stage = $('videoStage');
   if (stage) {
@@ -16090,8 +16191,7 @@ function renderChatSettingsDrawer(preserveScroll = true) {
   $('btnChatOpenFullSettings').onclick = (e) => {
     e.stopPropagation();
     drawer.classList.add('hidden');
-    state.settingsCat = 'chat';
-    navigate('settings');
+    openSettingsAt('chat');
   };
   drawer.querySelectorAll('[data-cs-tab]').forEach((b) => {
     b.onclick = (e) => {
@@ -17406,8 +17506,10 @@ function settingsHero(iconHtml, title, sub) {
   </div>`;
 }
 
-function settingRow(iconHtml, tone, label, desc, controlHtml) {
-  return `<div class="setting-row">
+function settingRow(iconHtml, tone, label, desc, controlHtml, rowKey = '') {
+  const keyAttr = rowKey ? ` data-set-row="${escapeHtml(rowKey)}"` : '';
+  const flashCls = rowKey && state.settingsFlashKey === rowKey ? ' flash-hit' : '';
+  return `<div class="setting-row${flashCls}"${keyAttr}>
     <div class="setting-main">
       <span class="setting-ico ${tone || ''}">${iconHtml}</span>
       <div>
@@ -17426,14 +17528,181 @@ function settingsGroupHead(iconHtml, title, actionsHtml = '') {
   </div>`;
 }
 
+function buildSettingsSearchIndex() {
+  const catLbl = (cat) => t(`set_cat_${cat}`);
+  const crumb = (cat, subKey) => (subKey ? `${catLbl(cat)} › ${t(subKey)}` : catLbl(cat));
+  return [
+    // General - Appearance
+    { key: 'language', cat: 'general', sub: 'appearance', title: t('set_language'), desc: t('set_language_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'theme', cat: 'general', sub: 'appearance', title: t('set_theme'), desc: t('set_theme_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'accent', cat: 'general', sub: 'appearance', title: t('set_accent'), desc: t('set_accent_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'card_density', cat: 'general', sub: 'appearance', title: t('set_card_density'), desc: t('set_card_density_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'ui_radius', cat: 'general', sub: 'appearance', title: t('set_ui_radius'), desc: t('set_ui_radius_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'startup_page', cat: 'general', sub: 'appearance', title: t('set_startup_page'), desc: t('set_startup_page_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'reduced_motion', cat: 'general', sub: 'appearance', title: t('set_reduced_motion'), desc: t('set_reduced_motion_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    { key: 'stream_lang', cat: 'general', sub: 'appearance', title: t('set_stream_lang'), desc: t('set_stream_lang_desc'), crumb: crumb('general', 'set_sub_appearance') },
+    // General - Sidebar & Notifs
+    { key: 'compact_sb', cat: 'general', sub: 'sidebar', title: t('set_compact_sb'), desc: t('set_compact_sb_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'sb_hover', cat: 'general', sub: 'sidebar', title: t('set_sb_hover'), desc: t('set_sb_hover_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'win_notifs', cat: 'general', sub: 'sidebar', title: t('set_win_notifs'), desc: t('set_win_notifs_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'dnd_fs_notifs', cat: 'general', sub: 'sidebar', title: t('set_dnd_fs_notifs'), desc: t('set_dnd_fs_notifs_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'hide_offline', cat: 'general', sub: 'sidebar', title: t('set_hide_offline'), desc: t('set_hide_offline_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'sb_always_expanded', cat: 'general', sub: 'sidebar', title: t('set_sb_always_expanded'), desc: t('set_sb_always_expanded_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'hide_rec', cat: 'general', sub: 'sidebar', title: t('set_hide_rec'), desc: t('set_hide_rec_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'hide_sim', cat: 'general', sub: 'sidebar', title: t('set_hide_sim'), desc: t('set_hide_sim_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'sb_streaks_hype', cat: 'general', sub: 'sidebar', title: t('set_sb_streaks_hype'), desc: t('set_sb_streaks_hype_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'sb_nav_tabs', cat: 'general', sub: 'sidebar', title: t('set_sb_nav_tabs'), desc: t('set_sb_nav_tabs_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    // General - Hidden
+    { key: 'hidden_cats', cat: 'general', sub: 'hidden', title: t('set_sec_hidden_cats', { n: (state.config?.ui?.hidden_categories || []).length }), desc: t('set_hidden_cats_desc'), crumb: crumb('general', 'set_sub_hidden') },
+    { key: 'hidden_chs', cat: 'general', sub: 'hidden', title: t('set_sec_hidden_chs', { n: (state.config?.ui?.hidden_channels || []).length }), desc: t('set_hidden_chs_desc'), crumb: crumb('general', 'set_sub_hidden') },
+    // Player - Video
+    { key: 'def_qual', cat: 'player', sub: 'video', title: t('set_def_qual'), desc: t('set_def_qual_desc'), crumb: crumb('player', 'set_sub_video') },
+    { key: 'ms_qual', cat: 'player', sub: 'video', title: t('set_ms_qual'), desc: t('set_ms_qual_auto_desc'), crumb: crumb('player', 'set_sub_video') },
+    { key: 'sharpness', cat: 'player', sub: 'video', title: t('set_sharpness'), desc: t('set_sharpness_desc'), crumb: crumb('player', 'set_sub_video') },
+    { key: 'card_prev', cat: 'player', sub: 'video', title: t('set_card_prev'), desc: t('set_card_prev_desc'), crumb: crumb('player', 'set_sub_video') },
+    // Player - Audio
+    { key: 'norm', cat: 'player', sub: 'audio', title: t('set_norm'), desc: t('set_norm_desc'), crumb: crumb('player', 'set_sub_audio') },
+    { key: 'boost200', cat: 'player', sub: 'audio', title: t('set_boost200'), desc: t('set_boost200_desc'), crumb: crumb('player', 'set_sub_audio') },
+    { key: 'per_vol', cat: 'player', sub: 'audio', title: t('set_per_vol'), desc: t('set_per_vol_desc'), crumb: crumb('player', 'set_sub_audio') },
+    { key: 'wheel_step', cat: 'player', sub: 'audio', title: t('set_wheel_step'), desc: t('set_wheel_step_desc'), crumb: crumb('player', 'set_sub_audio') },
+    // Player - HUD
+    { key: 'hud_qual', cat: 'player', sub: 'hud', title: t('set_hud_qual'), desc: t('set_hud_qual_desc'), crumb: crumb('player', 'set_sub_hud') },
+    { key: 'hud_ab', cat: 'player', sub: 'hud', title: t('set_hud_ab'), desc: t('set_hud_ab_desc'), crumb: crumb('player', 'set_sub_hud') },
+    { key: 'hud_dvr', cat: 'player', sub: 'hud', title: t('set_hud_dvr'), desc: t('set_hud_dvr_desc'), crumb: crumb('player', 'set_sub_hud') },
+    { key: 'hud_clip', cat: 'player', sub: 'hud', title: t('set_hud_clip'), desc: t('set_hud_clip_desc'), crumb: crumb('player', 'set_sub_hud') },
+    { key: 'hud_shot', cat: 'player', sub: 'hud', title: t('set_hud_shot'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
+    { key: 'hud_pip', cat: 'player', sub: 'hud', title: t('set_hud_pip'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
+    { key: 'hud_theatre', cat: 'player', sub: 'hud', title: t('set_hud_theatre'), desc: t('set_pl_sec_hud'), crumb: crumb('player', 'set_sub_hud') },
+    // Player - Advanced
+    { key: 'buf_preset', cat: 'player', sub: 'advanced', title: t('set_buf_preset'), desc: t('set_buf_preset_ll_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'native_fs', cat: 'player', sub: 'advanced', title: t('set_native_fs'), desc: t('set_native_fs_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'compat_render', cat: 'player', sub: 'advanced', title: t('set_compat_render'), desc: t('set_compat_render_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'codecs', cat: 'player', sub: 'advanced', title: t('set_pl_codecs_title'), desc: t('set_pl_codecs_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'sub_vod', cat: 'player', sub: 'advanced', title: t('set_sub_vod'), desc: t('set_sub_vod_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'dmca', cat: 'player', sub: 'advanced', title: t('set_dmca'), desc: t('set_dmca_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'vod_sync', cat: 'player', sub: 'advanced', title: t('set_vod_sync'), desc: t('set_vod_sync_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'vod_excl_live', cat: 'player', sub: 'advanced', title: t('set_vod_excl_live'), desc: t('set_vod_excl_live_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    // Player - Shortcuts
+    { key: 'shortcuts', cat: 'player', sub: 'shortcuts', title: t('kbd_title'), desc: t('kbd_fullscreen'), crumb: crumb('player', 'set_sub_shortcuts') },
+    // Chat - Display
+    { key: 'ch_pos', cat: 'chat', sub: 'display', title: t('set_ch_pos'), desc: t('set_ch_pos_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_font_size', cat: 'chat', sub: 'display', title: t('set_ch_font_size'), desc: t('set_ch_font_size_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_emote_size', cat: 'chat', sub: 'display', title: t('set_ch_emote_size'), desc: t('set_ch_emote_size_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_msg_density', cat: 'chat', sub: 'display', title: t('set_ch_msg_density'), desc: t('set_ch_msg_density_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_split', cat: 'chat', sub: 'display', title: t('set_ch_split'), desc: t('set_ch_split_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_colors', cat: 'chat', sub: 'display', title: t('set_ch_colors'), desc: t('set_ch_colors_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_rev', cat: 'chat', sub: 'display', title: t('set_ch_rev'), desc: t('set_ch_rev_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_ts', cat: 'chat', sub: 'display', title: t('set_ch_ts'), desc: t('set_ch_ts_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_roles', cat: 'chat', sub: 'display', title: t('set_ch_roles'), desc: t('set_ch_mentions'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_mentions', cat: 'chat', sub: 'display', title: t('set_ch_mentions'), desc: t('set_ch_mentions_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    // Chat - Behavior
+    { key: 'ch_delay', cat: 'chat', sub: 'behavior', title: t('set_ch_delay'), desc: t('set_ch_delay_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_hover_pause', cat: 'chat', sub: 'behavior', title: t('cs_hover_pause'), desc: t('cs_hover_pause_sub'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_slow', cat: 'chat', sub: 'behavior', title: t('cs_slow'), desc: t('cs_slow_sub'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_bonus', cat: 'chat', sub: 'behavior', title: t('set_ch_bonus'), desc: t('set_ch_bonus_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_auto_drops', cat: 'chat', sub: 'behavior', title: t('set_ch_auto_drops'), desc: t('set_ch_auto_drops_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_pinned', cat: 'chat', sub: 'behavior', title: t('set_ch_pinned'), desc: t('set_ch_pinned_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_polls', cat: 'chat', sub: 'behavior', title: t('set_ch_polls'), desc: t('set_ch_polls_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_hype_train', cat: 'chat', sub: 'behavior', title: t('set_ch_hype_train'), desc: t('set_ch_hype_train_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_7tv', cat: 'chat', sub: 'behavior', title: `${t('set_ch_7tv')} / ${t('set_ch_bttv')} / ${t('set_ch_ffz')}`, desc: t('set_ch_emotes_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_sound', cat: 'chat', sub: 'behavior', title: t('set_ch_sound'), desc: t('set_ch_mentions_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    { key: 'ch_anon', cat: 'chat', sub: 'behavior', title: t('set_ch_anon'), desc: t('set_ch_anon_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
+    // Chat - Filters
+    { key: 'ch_deleted', cat: 'chat', sub: 'filters', title: t('set_ch_deleted'), desc: t('set_ch_deleted_desc'), crumb: crumb('chat', 'set_sub_chat_filters') },
+    { key: 'ch_antispam', cat: 'chat', sub: 'filters', title: t('set_ch_antispam'), desc: t('set_ch_antispam_desc'), crumb: crumb('chat', 'set_sub_chat_filters') },
+    { key: 'ch_hide_bots', cat: 'chat', sub: 'filters', title: t('set_ch_hide_bots'), desc: t('set_ch_hide_bots_desc'), crumb: crumb('chat', 'set_sub_chat_filters') },
+    { key: 'ch_filters', cat: 'chat', sub: 'filters', title: t('cs_tab_filters'), desc: `${t('cs_blocked_users')} · ${t('cs_blocked_kw')} · ${t('cs_hl_kw')}`, crumb: crumb('chat', 'set_sub_chat_filters') },
+    // Single-page tabs
+    { key: '', cat: 'adblock', sub: '', title: t('set_cat_adblock'), desc: t('set_ab_engine_sec'), crumb: crumb('adblock') },
+    { key: '', cat: 'discord', sub: '', title: t('set_cat_discord'), desc: t('drpc_sec_general'), crumb: crumb('discord') },
+    { key: '', cat: 'accounts', sub: '', title: t('set_cat_accounts'), desc: t('set_acc_sec_active'), crumb: crumb('accounts') },
+    { key: 'sys_tray', cat: 'system', sub: '', title: t('set_sys_tray'), desc: t('set_sys_tray_desc'), crumb: crumb('system') },
+    { key: 'sys_startup', cat: 'system', sub: '', title: t('set_sys_startup'), desc: t('set_sys_startup_desc'), crumb: crumb('system') },
+    { key: 'sys_update', cat: 'system', sub: '', title: t('set_sys_auto_update'), desc: t('set_sys_auto_update_desc'), crumb: crumb('system') },
+    { key: 'sys_logs', cat: 'system', sub: '', title: t('set_sys_logs'), desc: t('set_sys_logs_desc'), crumb: crumb('system') },
+    { key: 'sys_backup', cat: 'system', sub: '', title: t('set_sys_backup'), desc: t('set_sys_backup_desc'), crumb: crumb('system') },
+    { key: '', cat: 'about', sub: '', title: t('set_cat_about'), desc: t('about_hw_title'), crumb: crumb('about') },
+  ];
+}
+
+function renderSettingsSearchResults(pane) {
+  const rawQ = (state.settingsSearch || '').trim();
+  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const q = norm(rawQ);
+  const hits = buildSettingsSearchIndex().filter((item) => norm(`${item.title} ${item.desc} ${item.crumb}`).includes(q));
+  pane.innerHTML = `
+    ${settingsHero(Icons.search(20), escapeHtml(t('set_search_title', { q: rawQ })), escapeHtml(t('set_search_count', { n: hits.length })))}
+    <div class="settings-group">
+      ${
+        hits.length
+          ? hits
+              .map(
+                (h) => `<button type="button" class="settings-search-hit" data-jump-cat="${escapeHtml(h.cat)}" data-jump-sub="${escapeHtml(h.sub)}" data-jump-key="${escapeHtml(h.key)}">
+                  <div style="min-width:0">
+                    <div class="setting-label">${escapeHtml(h.title)}</div>
+                    ${h.desc ? `<div class="setting-desc">${escapeHtml(h.desc)}</div>` : ''}
+                  </div>
+                  <span class="settings-search-crumb">${escapeHtml(h.crumb)}</span>
+                </button>`
+              )
+              .join('')
+          : `<div class="settings-search-empty">${escapeHtml(t('set_search_empty'))}</div>`
+      }
+    </div>`;
+  pane.querySelectorAll('[data-jump-cat]').forEach((btn) => {
+    btn.onclick = () => {
+      const cat = btn.dataset.jumpCat;
+      const sub = btn.dataset.jumpSub || '';
+      const key = btn.dataset.jumpKey || '';
+      clearSettingsSearchUi();
+      state.settingsCat = cat;
+      if (sub && state.settingsSub && Object.prototype.hasOwnProperty.call(state.settingsSub, cat)) {
+        state.settingsSub[cat] = sub;
+      }
+      state.settingsFlashKey = key;
+      renderSettingsNav();
+      renderSettingsPane();
+    };
+  });
+}
+
+function bindSettingsSubtabsAndFlash(pane) {
+  pane.querySelectorAll('[data-set-sub]').forEach((btn) => {
+    btn.onclick = () => {
+      state.settingsSub[state.settingsCat] = btn.dataset.setSub;
+      state.settingsFlashKey = '';
+      renderSettingsPane();
+    };
+  });
+  if (state.settingsFlashKey) {
+    const key = state.settingsFlashKey;
+    const target = pane.querySelector(`[data-set-row="${CSS.escape(key)}"]`);
+    if (target) {
+      requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+    }
+    clearTimeout(state._settingsFlashTimer);
+    state._settingsFlashTimer = setTimeout(() => {
+      if (state.settingsFlashKey === key) state.settingsFlashKey = '';
+      pane.querySelectorAll('.flash-hit').forEach((el) => el.classList.remove('flash-hit'));
+    }, 1700);
+  }
+}
+
 function renderSettingsPane() {
   const c = state.config;
   const pane = $('settingsPane');
   const viewSec = $('view-settings');
-  const sameCat = state._lastSettingsCat === state.settingsCat;
+  if (state.settingsSearch && state.settingsSearch.trim()) {
+    renderSettingsSearchResults(pane);
+    stopAboutTelemetryPolling();
+    return;
+  }
+  const activeSub = state.settingsSub?.[state.settingsCat] || '';
+  const tabKey = `${state.settingsCat}:${activeSub}`;
+  const sameCat = state._lastSettingsCat === tabKey;
   const savedPaneScroll = sameCat && pane ? pane.scrollTop : 0;
   const savedViewScroll = sameCat && viewSec ? viewSec.scrollTop : 0;
-  state._lastSettingsCat = state.settingsCat;
+  state._lastSettingsCat = tabKey;
   const restoreSettingsScroll = () => {
     if (!sameCat) {
       if (pane) pane.scrollTop = 0;
@@ -17445,13 +17714,13 @@ function renderSettingsPane() {
   };
 
   if (state.settingsCat === 'general') {
+    const sub = state.settingsSub.general || 'appearance';
     const accents = Object.entries(ACCENT_PRESETS);
     const customHex = c.ui.custom_accent_hex || '#9146ff';
     const curAppLang = c.ui.language || 'auto';
-    pane.innerHTML = `
-      ${settingsHero(Icons.sliders(20), escapeHtml(t('set_appearance')), escapeHtml(t('set_gen_sub')))}
-
-      <div class="settings-group">
+    let bodyHtml = '';
+    if (sub === 'appearance') {
+      bodyHtml = `<div class="settings-group">
         ${settingsGroupHead(Icons.sun(14), escapeHtml(t('set_sec_iface')))}
         ${settingRow(
           Icons.socialGlobe(15),
@@ -17460,7 +17729,8 @@ function renderSettingsPane() {
           escapeHtml(t('set_language_desc')),
           `<select id="setAppLang" class="pro-select small">
             ${SUPPORTED_LANGS.map((l) => `<option value="${l.code}" ${curAppLang === l.code ? 'selected' : ''}>${l.code === 'auto' ? `${escapeHtml(t('lang_auto'))} (${getAppLanguage().toUpperCase()})` : escapeHtml(l.label)}</option>`).join('')}
-          </select>`
+          </select>`,
+          'language'
         )}
         ${settingRow(
           Icons.moon(15),
@@ -17472,7 +17742,8 @@ function renderSettingsPane() {
             <button class="seg-btn ${c.ui.theme === 'Tinted' ? 'active' : ''}" data-set-theme="Tinted">${escapeHtml(t('theme_tinted'))}</button>
             <button class="seg-btn ${c.ui.theme === 'Amoled' ? 'active' : ''}" data-set-theme="Amoled">${escapeHtml(t('theme_amoled'))}</button>
             <button class="seg-btn ${c.ui.theme === 'Light' ? 'active' : ''}" data-set-theme="Light">${escapeHtml(t('theme_light'))}</button>
-          </div>`
+          </div>`,
+          'theme'
         )}
         ${settingRow(
           Icons.star(15),
@@ -17481,11 +17752,12 @@ function renderSettingsPane() {
           escapeHtml(t('set_accent_desc')),
           `<div class="swatch-row">
             ${accents.map(([k, hex]) => `<button class="swatch ${c.ui.accent === k ? 'active' : ''}" data-set-accent="${k}" style="background:${hex}" title="${k}"></button>`).join('')}
-            <label class="swatch-custom-wrap ${c.ui.accent === 'Custom' ? 'active' : ''}" title="Couleur libre (${escapeHtml(customHex)})">
+            <label class="swatch-custom-wrap ${c.ui.accent === 'Custom' ? 'active' : ''}" title="${escapeHtml(t('set_accent'))} (${escapeHtml(customHex)})">
               <span class="swatch-custom-inner" style="background:${escapeHtml(customHex)}"></span>
               <input id="inpCustomAccent" class="swatch-custom-input" type="color" value="${escapeHtml(customHex)}" />
             </label>
-          </div>`
+          </div>`,
+          'accent'
         )}
         ${settingRow(
           Icons.grid(15),
@@ -17496,7 +17768,8 @@ function renderSettingsPane() {
             <button class="seg-btn ${(c.ui.card_density || 'normal') === 'compact' ? 'active' : ''}" data-set-density="compact">${escapeHtml(t('density_compact'))}</button>
             <button class="seg-btn ${(c.ui.card_density || 'normal') === 'normal' ? 'active' : ''}" data-set-density="normal">${escapeHtml(t('density_normal'))}</button>
             <button class="seg-btn ${(c.ui.card_density || 'normal') === 'large' ? 'active' : ''}" data-set-density="large">${escapeHtml(t('density_large'))}</button>
-          </div>`
+          </div>`,
+          'card_density'
         )}
         ${settingRow(
           Icons.sliders(15),
@@ -17507,7 +17780,8 @@ function renderSettingsPane() {
             <button class="seg-btn ${(c.ui.ui_radius || 'modern') === 'sharp' ? 'active' : ''}" data-set-radius="sharp">${escapeHtml(t('radius_sharp'))}</button>
             <button class="seg-btn ${(c.ui.ui_radius || 'modern') === 'modern' ? 'active' : ''}" data-set-radius="modern">${escapeHtml(t('radius_modern'))}</button>
             <button class="seg-btn ${(c.ui.ui_radius || 'modern') === 'round' ? 'active' : ''}" data-set-radius="round">${escapeHtml(t('radius_round'))}</button>
-          </div>`
+          </div>`,
+          'ui_radius'
         )}
         ${settingRow(
           Icons.home(15),
@@ -17519,14 +17793,16 @@ function renderSettingsPane() {
             <option value="home" ${c.ui.startup_page === 'home' ? 'selected' : ''}>${escapeHtml(t('nav_popular'))}</option>
             <option value="following" ${c.ui.startup_page === 'following' ? 'selected' : ''}>${escapeHtml(t('nav_following'))}</option>
             <option value="browse" ${c.ui.startup_page === 'browse' ? 'selected' : ''}>${escapeHtml(t('nav_browse'))}</option>
-          </select>`
+          </select>`,
+          'startup_page'
         )}
         ${settingRow(
           Icons.zap(15),
           '',
           escapeHtml(t('set_reduced_motion')),
           escapeHtml(t('set_reduced_motion_desc')),
-          `<button class="switch ${c.ui.reduced_motion ? 'on' : ''}" id="swReducedMotion"></button>`
+          `<button class="switch ${c.ui.reduced_motion ? 'on' : ''}" id="swReducedMotion"></button>`,
+          'reduced_motion'
         )}
         ${settingRow(
           Icons.compass(15),
@@ -17537,76 +17813,86 @@ function renderSettingsPane() {
             <option value="auto" ${state.langFilter === 'auto' ? 'selected' : ''}>${escapeHtml(t('lang_auto'))} (${detectSystemLang().toUpperCase()})</option>
             <option value="all" ${state.langFilter === 'all' ? 'selected' : ''}>${escapeHtml(t('lang_all'))}</option>
             ${STREAM_LANGS.map((l) => `<option value="${l.code}" ${state.langFilter === l.code ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
-          </select>`
+          </select>`,
+          'stream_lang'
         )}
-      </div>
-
-      <div class="settings-group">
+      </div>`;
+    } else if (sub === 'sidebar') {
+      bodyHtml = `<div class="settings-group">
         ${settingsGroupHead(Icons.layoutSide(14), escapeHtml(t('set_sec_sidebar')))}
         ${settingRow(
           Icons.collapseLeft(15),
           'tone-accent',
           escapeHtml(t('set_compact_sb')),
           escapeHtml(t('set_compact_sb_desc')),
-          `<button class="switch ${c.ui.sidebar_collapsed ? 'on' : ''}" id="swSidebar"></button>`
+          `<button class="switch ${c.ui.sidebar_collapsed ? 'on' : ''}" id="swSidebar"></button>`,
+          'compact_sb'
         )}
         ${settingRow(
           Icons.eye(15),
           'tone-green',
           escapeHtml(t('set_sb_hover')),
           escapeHtml(t('set_sb_hover_desc')),
-          `<button class="switch ${c.ui.sidebar_hover_preview !== false ? 'on' : ''}" data-uisw="sidebar_hover_preview"></button>`
+          `<button class="switch ${c.ui.sidebar_hover_preview !== false ? 'on' : ''}" data-uisw="sidebar_hover_preview"></button>`,
+          'sb_hover'
         )}
         ${settingRow(
           Icons.bell(15),
           'tone-amber',
           escapeHtml(t('set_win_notifs')),
           escapeHtml(t('set_win_notifs_desc')),
-          `<button class="switch ${c.ui.live_notifications_enabled !== false ? 'on' : ''}" data-uisw="live_notifications_enabled"></button>`
+          `<button class="switch ${c.ui.live_notifications_enabled !== false ? 'on' : ''}" data-uisw="live_notifications_enabled"></button>`,
+          'win_notifs'
         )}
         ${settingRow(
           Icons.moon(15),
           'tone-purple',
           escapeHtml(t('set_dnd_fs_notifs')),
           escapeHtml(t('set_dnd_fs_notifs_desc')),
-          `<button class="switch ${c.ui.dnd_fullscreen_notifs ? 'on' : ''}" data-uisw="dnd_fullscreen_notifs"></button>`
+          `<button class="switch ${c.ui.dnd_fullscreen_notifs ? 'on' : ''}" data-uisw="dnd_fullscreen_notifs"></button>`,
+          'dnd_fs_notifs'
         )}
         ${settingRow(
           Icons.eyeOff(15),
           '',
           escapeHtml(t('set_hide_offline')),
           escapeHtml(t('set_hide_offline_desc')),
-          `<button class="switch ${c.ui.sidebar_hide_offline ? 'on' : ''}" data-uisw="sidebar_hide_offline"></button>`
+          `<button class="switch ${c.ui.sidebar_hide_offline ? 'on' : ''}" data-uisw="sidebar_hide_offline"></button>`,
+          'hide_offline'
         )}
         ${settingRow(
           Icons.chevronDown(15),
           '',
           escapeHtml(t('set_sb_always_expanded')),
           escapeHtml(t('set_sb_always_expanded_desc')),
-          `<button class="switch ${c.ui.sidebar_always_expanded ? 'on' : ''}" data-uisw="sidebar_always_expanded"></button>`
+          `<button class="switch ${c.ui.sidebar_always_expanded ? 'on' : ''}" data-uisw="sidebar_always_expanded"></button>`,
+          'sb_always_expanded'
         )}
         ${settingRow(
           Icons.flame(15),
           '',
           escapeHtml(t('set_hide_rec')),
           escapeHtml(t('set_hide_rec_desc')),
-          `<button class="switch ${c.ui.sidebar_hide_recommended ? 'on' : ''}" data-uisw="sidebar_hide_recommended"></button>`
+          `<button class="switch ${c.ui.sidebar_hide_recommended ? 'on' : ''}" data-uisw="sidebar_hide_recommended"></button>`,
+          'hide_rec'
         )}
         ${settingRow(
           Icons.tv(15),
           '',
           escapeHtml(t('set_hide_sim')),
           escapeHtml(t('set_hide_sim_desc')),
-          `<button class="switch ${c.ui.sidebar_hide_similar ? 'on' : ''}" data-uisw="sidebar_hide_similar"></button>`
+          `<button class="switch ${c.ui.sidebar_hide_similar ? 'on' : ''}" data-uisw="sidebar_hide_similar"></button>`,
+          'hide_sim'
         )}
         ${settingRow(
           Icons.flame(15),
           'tone-amber',
           escapeHtml(t('set_sb_streaks_hype')),
           escapeHtml(t('set_sb_streaks_hype_desc')),
-          `<button class="switch ${c.ui.sidebar_show_streaks_hype !== false ? 'on' : ''}" data-uisw="sidebar_show_streaks_hype"></button>`
+          `<button class="switch ${c.ui.sidebar_show_streaks_hype !== false ? 'on' : ''}" data-uisw="sidebar_show_streaks_hype"></button>`,
+          'sb_streaks_hype'
         )}
-        <div class="setting-row" style="flex-direction:column;align-items:flex-start;gap:8px">
+        <div class="setting-row${state.settingsFlashKey === 'sb_nav_tabs' ? ' flash-hit' : ''}" data-set-row="sb_nav_tabs" style="flex-direction:column;align-items:flex-start;gap:8px">
           <div>
             <div class="setting-label">${escapeHtml(t('set_sb_nav_tabs'))}</div>
             <div class="setting-desc">${escapeHtml(t('set_sb_nav_tabs_desc'))}</div>
@@ -17630,11 +17916,11 @@ function renderSettingsPane() {
               .join('')}
           </div>
         </div>
-      </div>
-
-      <div class="settings-group">
+      </div>`;
+    } else {
+      bodyHtml = `<div class="settings-group">
         ${settingsGroupHead(Icons.eyeOff(14), escapeHtml(t('set_sec_hidden_cats', { n: (c.ui.hidden_categories || []).length })))}
-        <div class="setting-row" style="flex-direction:column;align-items:flex-start;gap:10px">
+        <div class="setting-row${state.settingsFlashKey === 'hidden_cats' ? ' flash-hit' : ''}" data-set-row="hidden_cats" style="flex-direction:column;align-items:flex-start;gap:10px">
           <div class="setting-desc">${escapeHtml(t('set_hidden_cats_desc'))}</div>
           <div class="cat-hide-search-wrap">
             <div class="cat-hide-search-row">
@@ -17655,7 +17941,7 @@ function renderSettingsPane() {
 
       <div class="settings-group">
         ${settingsGroupHead(Icons.eyeOff(14), escapeHtml(t('set_sec_hidden_chs', { n: (c.ui.hidden_channels || []).length })))}
-        <div class="setting-row" style="flex-direction:column;align-items:flex-start;gap:10px">
+        <div class="setting-row${state.settingsFlashKey === 'hidden_chs' ? ' flash-hit' : ''}" data-set-row="hidden_chs" style="flex-direction:column;align-items:flex-start;gap:10px">
           <div class="setting-desc">${escapeHtml(t('set_hidden_chs_desc'))}</div>
           <div class="cat-hide-search-wrap">
             <div class="cat-hide-search-row">
@@ -17673,8 +17959,15 @@ function renderSettingsPane() {
           </div>
         </div>
       </div>`;
+    }
+    pane.innerHTML = `
+      ${settingsHero(Icons.sliders(20), escapeHtml(t('set_appearance')), escapeHtml(t('set_gen_sub')))}
+      ${renderSettingsSubtabsHtml('general')}
+      ${bodyHtml}`;
+    restoreSettingsScroll();
+    bindSettingsSubtabsAndFlash(pane);
 
-    $('setAppLang').onchange = async (e) => {
+    if ($('setAppLang')) $('setAppLang').onchange = async (e) => {
       c.ui.language = e.target.value;
       await persistConfig();
       applyLanguageFromConfig();
@@ -17691,7 +17984,7 @@ function renderSettingsPane() {
       renderSettingsPane();
     };
 
-    $('setPrefLang').onchange = async (e) => {
+    if ($('setPrefLang')) $('setPrefLang').onchange = async (e) => {
       state.langFilter = e.target.value;
       c.ui.preferred_languages = [state.langFilter];
       if ($('homeLangSelect')) $('homeLangSelect').value = state.langFilter;
@@ -17736,7 +18029,7 @@ function renderSettingsPane() {
       await persistConfig();
       renderSettingsPane();
     });
-    $('swSidebar').onclick = async () => {
+    if ($('swSidebar')) $('swSidebar').onclick = async () => {
       c.ui.sidebar_collapsed = !c.ui.sidebar_collapsed;
       state.sidebarAutoOverride = null;
       applyResponsiveSidebar();
@@ -18417,6 +18710,7 @@ function renderSettingsPane() {
       btn.onclick = () => testSingleNet(Number(btn.dataset.testNet));
     });
   } else if (state.settingsCat === 'player') {
+    const sub = state.settingsSub.player || 'video';
     const codecs = detectWebViewCodecs();
     const codecChips = `
       <div class="codec-chips-row">
@@ -18424,19 +18718,9 @@ function renderSettingsPane() {
         <span class="codec-chip ${codecs.hevc ? 'ok' : 'miss'}">HEVC / H.265 ${codecs.hevc ? '✓' : '✗'}</span>
         <span class="codec-chip ${codecs.av1 ? 'ok' : 'miss'}">AV1 ${codecs.av1 ? '✓' : '✗'}</span>
       </div>`;
-    pane.innerHTML = `
-      ${settingsHero(Icons.play(20), escapeHtml(t('set_pl_hero_title')), escapeHtml(t('set_pl_hero_sub')))}
-
-      <div class="settings-group">
-        ${settingsGroupHead(Icons.gpu(14), escapeHtml(t('set_pl_sec_codecs')))}
-        ${settingRow(Icons.cpu(15), codecs.hevc ? 'tone-green' : 'tone-amber', escapeHtml(t('set_pl_codecs_title')), escapeHtml(t('set_pl_codecs_desc')), codecChips)}
-        <div class="codec-hint-bar ${codecs.hevc ? 'ok' : 'warn'}">
-          <span>${escapeHtml(codecs.hevc ? t('set_pl_hevc_ok_hint') : t('set_pl_hevc_missing_hint'))}</span>
-          ${codecs.hevc ? '' : `<button type="button" id="btnSettingsInstallHevc" class="btn secondary small">${escapeHtml(t('qual_hevc_install_btn'))}</button>`}
-        </div>
-      </div>
-
-      <div class="settings-group">
+    let bodyHtml = '';
+    if (sub === 'video') {
+      bodyHtml = `<div class="settings-group">
         ${settingsGroupHead(Icons.tv(14), escapeHtml(t('set_pl_sec_stream')))}
         ${settingRow(
           Icons.chart(15),
@@ -18453,7 +18737,8 @@ function renderSettingsPane() {
             <option value="360" ${c.player.default_quality === '360' ? 'selected' : ''}>360p</option>
             <option value="160" ${c.player.default_quality === '160' ? 'selected' : ''}>160p</option>
             <option value="audio" ${c.player.default_quality === 'audio' ? 'selected' : ''}>${escapeHtml(t('ps_audio_only'))}</option>
-          </select>`
+          </select>`,
+          'def_qual'
         )}
         ${(() => {
           const msProf = getEffectiveMsQualityProfile();
@@ -18492,7 +18777,8 @@ function renderSettingsPane() {
                 <option value="high" ${msProf === 'high' ? 'selected' : ''}>${escapeHtml(t('set_ms_qual_high'))}</option>
                 <option value="max" ${msProf === 'max' ? 'selected' : ''}>${escapeHtml(t('set_ms_qual_max'))}</option>
                 <option value="custom" ${msProf === 'custom' ? 'selected' : ''}>${escapeHtml(t('set_ms_qual_custom'))}</option>
-              </select>`
+              </select>`,
+              'ms_qual'
             )}
             ${
               msProf === 'custom'
@@ -18518,8 +18804,70 @@ function renderSettingsPane() {
           'tone-green',
           escapeHtml(t('set_sharpness')),
           escapeHtml(t('set_sharpness_desc')),
-          `<button class="switch ${c.player.enhanced_sharpness ? 'on' : ''}" data-toggle="enhanced_sharpness"></button>`
+          `<button class="switch ${c.player.enhanced_sharpness ? 'on' : ''}" data-toggle="enhanced_sharpness"></button>`,
+          'sharpness'
         )}
+        ${settingRow(
+          Icons.eye(15),
+          '',
+          escapeHtml(t('set_card_prev')),
+          escapeHtml(t('set_card_prev_desc')),
+          `<button class="switch ${c.player.hover_video_preview !== false ? 'on' : ''}" data-toggle="hover_video_preview"></button>`,
+          'card_prev'
+        )}
+      </div>`;
+    } else if (sub === 'audio') {
+      bodyHtml = `<div class="settings-group">
+        ${settingsGroupHead(Icons.volume(14), escapeHtml(t('set_pl_sec_audio')))}
+        ${settingRow(Icons.sliders(15), 'tone-green', escapeHtml(t('set_norm')), escapeHtml(t('set_norm_desc')), `<button class="switch ${c.player.audio_compressor ? 'on' : ''}" data-toggle="audio_compressor"></button>`, 'norm')}
+        ${settingRow(Icons.volume(15), 'tone-amber', escapeHtml(t('set_boost200')), escapeHtml(t('set_boost200_desc')), `<button class="switch ${c.player.audio_boost_200 ? 'on' : ''}" data-toggle="audio_boost_200"></button>`, 'boost200')}
+        ${settingRow(Icons.bookmark(15), 'tone-accent', escapeHtml(t('set_per_vol')), escapeHtml(t('set_per_vol_desc')), `<button class="switch ${c.player.per_streamer_volume ? 'on' : ''}" data-toggle="per_streamer_volume"></button>`, 'per_vol')}
+        ${settingRow(
+          Icons.speed(15),
+          '',
+          escapeHtml(t('set_wheel_step')),
+          escapeHtml(t('set_wheel_step_desc')),
+          `<select id="setWheelStep" class="pro-select small">
+            <option value="1" ${Number(c.player.wheel_volume_step) === 1 ? 'selected' : ''}>1%</option>
+            <option value="2" ${Number(c.player.wheel_volume_step) === 2 ? 'selected' : ''}>2%</option>
+            <option value="5" ${Number(c.player.wheel_volume_step) === 5 || !c.player.wheel_volume_step ? 'selected' : ''}>5%</option>
+            <option value="10" ${Number(c.player.wheel_volume_step) === 10 ? 'selected' : ''}>10%</option>
+          </select>`,
+          'wheel_step'
+        )}
+      </div>`;
+    } else if (sub === 'hud') {
+      const hudCards = [
+        { rowKey: 'hud_qual', toggle: 'hud_show_quality', icon: Icons.chart(15), tone: 'tone-accent', title: t('set_hud_qual'), desc: t('set_hud_qual_desc'), on: c.player.hud_show_quality !== false },
+        { rowKey: 'hud_ab', toggle: 'show_adblock_badge', icon: Icons.shield(15), tone: 'tone-green', title: t('set_hud_ab'), desc: t('set_hud_ab_desc'), on: c.player.show_adblock_badge !== false },
+        { rowKey: 'hud_dvr', toggle: 'hud_show_dvr_skip', icon: Icons.rewind30(15), tone: '', title: t('set_hud_dvr'), desc: t('set_hud_dvr_desc'), on: c.player.hud_show_dvr_skip !== false },
+        { rowKey: 'hud_clip', toggle: 'hud_show_clip', icon: Icons.clip(15), tone: '', title: t('set_hud_clip'), desc: t('set_hud_clip_desc'), on: c.player.hud_show_clip !== false },
+        { rowKey: 'hud_shot', toggle: 'hud_show_screenshot', icon: Icons.camera(15), tone: '', title: t('set_hud_shot'), desc: '', on: c.player.hud_show_screenshot !== false },
+        { rowKey: 'hud_pip', toggle: 'hud_show_pip', icon: Icons.pip(15), tone: '', title: t('set_hud_pip'), desc: '', on: c.player.hud_show_pip !== false },
+        { rowKey: 'hud_theatre', toggle: 'hud_show_theatre', icon: Icons.theatre(15), tone: '', title: t('set_hud_theatre'), desc: '', on: c.player.hud_show_theatre !== false },
+      ];
+      bodyHtml = `<div class="settings-group">
+        ${settingsGroupHead(Icons.settings(14), escapeHtml(t('set_pl_sec_hud')))}
+        <div class="settings-compact-grid">
+          ${hudCards
+            .map(
+              (hc) => `<div class="compact-toggle-card${state.settingsFlashKey === hc.rowKey ? ' flash-hit' : ''}" data-set-row="${hc.rowKey}">
+                <div class="compact-toggle-l">
+                  <span class="setting-ico ${hc.tone}">${hc.icon}</span>
+                  <div style="min-width:0">
+                    <div class="compact-toggle-title">${escapeHtml(hc.title)}</div>
+                    ${hc.desc ? `<div class="compact-toggle-sub">${escapeHtml(hc.desc)}</div>` : ''}
+                  </div>
+                </div>
+                <button class="switch ${hc.on ? 'on' : ''}" data-toggle="${hc.toggle}"></button>
+              </div>`
+            )
+            .join('')}
+        </div>
+      </div>`;
+    } else if (sub === 'advanced') {
+      bodyHtml = `<div class="settings-group">
+        ${settingsGroupHead(Icons.zap(14), escapeHtml(t('set_pl_sec_adv_disp')))}
         ${(() => {
           const curPreset = getEffectiveBufferPreset();
           const presetDescKey =
@@ -18540,7 +18888,8 @@ function renderSettingsPane() {
               <option value="low_latency" ${curPreset === 'low_latency' ? 'selected' : ''}>${escapeHtml(t('set_buf_preset_ll'))}</option>
               <option value="stability" ${curPreset === 'stability' ? 'selected' : ''}>${escapeHtml(t('set_buf_preset_stability'))}</option>
               <option value="custom" ${curPreset === 'custom' ? 'selected' : ''}>${escapeHtml(t('set_buf_preset_custom'))}</option>
-            </select>`
+            </select>`,
+            'buf_preset'
           );
         })()}
         ${
@@ -18587,47 +18936,60 @@ function renderSettingsPane() {
               </div>`
             : ''
         }
-        ${settingRow(Icons.lock(15), 'tone-purple', escapeHtml(t('set_sub_vod')), escapeHtml(t('set_sub_vod_desc')), `<button class="switch ${c.player.sub_only_vod_bypass ? 'on' : ''}" data-toggle="sub_only_vod_bypass"></button>`)}
-        ${settingRow(Icons.activity(15), 'tone-green', escapeHtml(t('set_dmca')), escapeHtml(t('set_dmca_desc')), `<button class="switch ${c.player.dmca_vod_audio_recovery ? 'on' : ''}" data-toggle="dmca_vod_audio_recovery"></button>`)}
-        ${settingRow(Icons.clock(15), 'tone-accent', escapeHtml(t('set_vod_sync')), escapeHtml(t('set_vod_sync_desc')), `<button class="switch ${c.player.sync_vod_history !== false ? 'on' : ''}" data-toggle="sync_vod_history"></button>`)}
-        ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_vod_excl_live')), escapeHtml(t('set_vod_excl_live_desc')), `<button class="switch ${c.player.exclude_lives_from_continue_watching !== false ? 'on' : ''}" data-toggle="exclude_lives_from_continue_watching"></button>`)}
-        ${settingRow(Icons.eye(15), '', escapeHtml(t('set_card_prev')), escapeHtml(t('set_card_prev_desc')), `<button class="switch ${c.player.hover_video_preview !== false ? 'on' : ''}" data-toggle="hover_video_preview"></button>`)}
-      </div>
-
-      <div class="settings-group">
-        ${settingsGroupHead(Icons.volume(14), escapeHtml(t('set_pl_sec_audio')))}
-        ${settingRow(Icons.sliders(15), 'tone-green', escapeHtml(t('set_norm')), escapeHtml(t('set_norm_desc')), `<button class="switch ${c.player.audio_compressor ? 'on' : ''}" data-toggle="audio_compressor"></button>`)}
-        ${settingRow(Icons.volume(15), 'tone-amber', escapeHtml(t('set_boost200')), escapeHtml(t('set_boost200_desc')), `<button class="switch ${c.player.audio_boost_200 ? 'on' : ''}" data-toggle="audio_boost_200"></button>`)}
-        ${settingRow(Icons.bookmark(15), 'tone-accent', escapeHtml(t('set_per_vol')), escapeHtml(t('set_per_vol_desc')), `<button class="switch ${c.player.per_streamer_volume ? 'on' : ''}" data-toggle="per_streamer_volume"></button>`)}
         ${settingRow(
-          Icons.speed(15),
-          '',
-          escapeHtml(t('set_wheel_step')),
-          escapeHtml(t('set_wheel_step_desc')),
-          `<select id="setWheelStep" class="pro-select small">
-            <option value="1" ${Number(c.player.wheel_volume_step) === 1 ? 'selected' : ''}>1%</option>
-            <option value="2" ${Number(c.player.wheel_volume_step) === 2 ? 'selected' : ''}>2%</option>
-            <option value="5" ${Number(c.player.wheel_volume_step) === 5 || !c.player.wheel_volume_step ? 'selected' : ''}>5%</option>
-            <option value="10" ${Number(c.player.wheel_volume_step) === 10 ? 'selected' : ''}>10%</option>
-          </select>`
+          Icons.maximize(15),
+          'tone-accent',
+          escapeHtml(t('set_native_fs')),
+          escapeHtml(t('set_native_fs_desc')),
+          `<button class="switch ${c.player.native_fullscreen_mode ? 'on' : ''}" data-toggle="native_fullscreen_mode"></button>`,
+          'native_fs'
         )}
+        ${(() => {
+          const wantCompat = Boolean(c.player.compat_video_render);
+          const needsRestart = wantCompat !== Boolean(state.compatRenderActiveAtBoot);
+          const ctrl = `<div style="display:flex;align-items:center;gap:10px">
+            ${needsRestart ? `<button type="button" id="btnRestartCompatRender" class="btn primary small">${Icons.refresh(13)}<span>${escapeHtml(t('btn_restart_app'))}</span></button>` : ''}
+            <button class="switch ${wantCompat ? 'on' : ''}" data-toggle="compat_video_render"></button>
+          </div>`;
+          return settingRow(
+            Icons.shield(15),
+            'tone-amber',
+            escapeHtml(t('set_compat_render')),
+            escapeHtml(t('set_compat_render_desc')),
+            ctrl,
+            'compat_render'
+          );
+        })()}
       </div>
 
       <div class="settings-group">
-        ${settingsGroupHead(Icons.settings(14), escapeHtml(t('set_pl_sec_hud')))}
-        ${settingRow(Icons.chart(15), 'tone-accent', escapeHtml(t('set_hud_qual')), escapeHtml(t('set_hud_qual_desc')), `<button class="switch ${c.player.hud_show_quality !== false ? 'on' : ''}" data-toggle="hud_show_quality"></button>`)}
-        ${settingRow(Icons.shield(15), 'tone-green', escapeHtml(t('set_hud_ab')), escapeHtml(t('set_hud_ab_desc')), `<button class="switch ${c.player.show_adblock_badge !== false ? 'on' : ''}" data-toggle="show_adblock_badge"></button>`)}
-        ${settingRow(Icons.rewind30(15), '', escapeHtml(t('set_hud_dvr')), escapeHtml(t('set_hud_dvr_desc')), `<button class="switch ${c.player.hud_show_dvr_skip !== false ? 'on' : ''}" data-toggle="hud_show_dvr_skip"></button>`)}
-        ${settingRow(Icons.clip(15), '', escapeHtml(t('set_hud_clip')), escapeHtml(t('set_hud_clip_desc')), `<button class="switch ${c.player.hud_show_clip !== false ? 'on' : ''}" data-toggle="hud_show_clip"></button>`)}
-        ${settingRow(Icons.camera(15), '', escapeHtml(t('set_hud_shot')), '', `<button class="switch ${c.player.hud_show_screenshot !== false ? 'on' : ''}" data-toggle="hud_show_screenshot"></button>`)}
-        ${settingRow(Icons.pip(15), '', escapeHtml(t('set_hud_pip')), '', `<button class="switch ${c.player.hud_show_pip !== false ? 'on' : ''}" data-toggle="hud_show_pip"></button>`)}
-        ${settingRow(Icons.theatre(15), '', escapeHtml(t('set_hud_theatre')), '', `<button class="switch ${c.player.hud_show_theatre !== false ? 'on' : ''}" data-toggle="hud_show_theatre"></button>`)}
+        ${settingsGroupHead(Icons.gpu(14), escapeHtml(t('set_pl_sec_codecs')))}
+        ${settingRow(Icons.cpu(15), codecs.hevc ? 'tone-green' : 'tone-amber', escapeHtml(t('set_pl_codecs_title')), escapeHtml(t('set_pl_codecs_desc')), codecChips, 'codecs')}
+        <div class="codec-hint-bar ${codecs.hevc ? 'ok' : 'warn'}">
+          <span>${escapeHtml(codecs.hevc ? t('set_pl_hevc_ok_hint') : t('set_pl_hevc_missing_hint'))}</span>
+          ${codecs.hevc ? '' : `<button type="button" id="btnSettingsInstallHevc" class="btn secondary small">${escapeHtml(t('qual_hevc_install_btn'))}</button>`}
+        </div>
       </div>
 
       <div class="settings-group">
+        ${settingsGroupHead(Icons.lock(14), escapeHtml(t('set_pl_sec_vod')))}
+        ${settingRow(Icons.lock(15), 'tone-purple', escapeHtml(t('set_sub_vod')), escapeHtml(t('set_sub_vod_desc')), `<button class="switch ${c.player.sub_only_vod_bypass ? 'on' : ''}" data-toggle="sub_only_vod_bypass"></button>`, 'sub_vod')}
+        ${settingRow(Icons.activity(15), 'tone-green', escapeHtml(t('set_dmca')), escapeHtml(t('set_dmca_desc')), `<button class="switch ${c.player.dmca_vod_audio_recovery ? 'on' : ''}" data-toggle="dmca_vod_audio_recovery"></button>`, 'dmca')}
+        ${settingRow(Icons.clock(15), 'tone-accent', escapeHtml(t('set_vod_sync')), escapeHtml(t('set_vod_sync_desc')), `<button class="switch ${c.player.sync_vod_history !== false ? 'on' : ''}" data-toggle="sync_vod_history"></button>`, 'vod_sync')}
+        ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_vod_excl_live')), escapeHtml(t('set_vod_excl_live_desc')), `<button class="switch ${c.player.exclude_lives_from_continue_watching !== false ? 'on' : ''}" data-toggle="exclude_lives_from_continue_watching"></button>`, 'vod_excl_live')}
+      </div>`;
+    } else {
+      bodyHtml = `<div class="settings-group" data-set-row="shortcuts">
         ${settingsGroupHead(Icons.keyboard(14), escapeHtml(t('kbd_title')))}
         ${buildShortcutsHtml()}
       </div>`;
+    }
+    pane.innerHTML = `
+      ${settingsHero(Icons.play(20), escapeHtml(t('set_pl_hero_title')), escapeHtml(t('set_pl_hero_sub')))}
+      ${renderSettingsSubtabsHtml('player')}
+      ${bodyHtml}`;
+    restoreSettingsScroll();
+    bindSettingsSubtabsAndFlash(pane);
     $('btnSettingsInstallHevc')?.addEventListener('click', () => {
       invoke('open_hevc_codec_store').catch(() => {});
     });
@@ -18664,7 +19026,7 @@ function renderSettingsPane() {
         startHlsPlayback(url, false);
       }
     });
-    $('setWheelStep').onchange = async (e) => {
+    if ($('setWheelStep')) $('setWheelStep').onchange = async (e) => {
       c.player.wheel_volume_step = Number(e.target.value) || 5;
       await persistConfig();
     };
@@ -18688,6 +19050,9 @@ function renderSettingsPane() {
       };
       adaptMinEl.onchange = () => persistConfig();
     }
+    $('btnRestartCompatRender')?.addEventListener('click', () => {
+      invoke('relaunch_app').catch(() => {});
+    });
     pane.querySelectorAll('[data-toggle]').forEach((sw) => {
       sw.onclick = async () => {
         const k = sw.dataset.toggle;
@@ -18696,6 +19061,12 @@ function renderSettingsPane() {
           c.player.volume_percent = 100;
         }
         await persistConfig();
+        if (k === 'compat_video_render') {
+          syncDesktopPrefs();
+          if (Boolean(c.player.compat_video_render) !== Boolean(state.compatRenderActiveAtBoot)) {
+            showToast(t('toast_restart_required'));
+          }
+        }
         applyAudioSettings();
         applyEnhancedSharpness();
         applyHudButtonVisibility();
@@ -18708,15 +19079,15 @@ function renderSettingsPane() {
       };
     });
   } else if (state.settingsCat === 'chat') {
+    const sub = state.settingsSub.chat || 'display';
     const tagsHtml = (arr, kind) =>
       (arr || [])
         .map((item) => `<span class="cs-tag">${escapeHtml(item)}<button type="button" data-set-cs-rm="${kind}" data-val="${escapeHtml(item)}">×</button></span>`)
         .join('');
 
-    pane.innerHTML = `
-      ${settingsHero(Icons.chat(20), escapeHtml(t('set_ch_hero_title')), escapeHtml(t('set_ch_hero_sub')))}
-
-      <div class="settings-group">
+    let bodyHtml = '';
+    if (sub === 'display') {
+      bodyHtml = `<div class="settings-group">
         ${settingsGroupHead(Icons.chat(14), escapeHtml(t('set_ch_sec_disp')))}
         ${settingRow(
           Icons.layoutSide(15),
@@ -18727,7 +19098,8 @@ function renderSettingsPane() {
             <button class="seg-btn ${c.chat.placement === 'Right' ? 'active' : ''}" data-chat-pos="Right">${escapeHtml(t('pos_right'))}</button>
             <button class="seg-btn ${c.chat.placement === 'Left' ? 'active' : ''}" data-chat-pos="Left">${escapeHtml(t('pos_left'))}</button>
             <button class="seg-btn ${c.chat.placement === 'Hidden' ? 'active' : ''}" data-chat-pos="Hidden">${escapeHtml(t('pos_hidden'))}</button>
-          </div>`
+          </div>`,
+          'ch_pos'
         )}
         ${settingRow(
           Icons.sliders(15),
@@ -18736,7 +19108,8 @@ function renderSettingsPane() {
           escapeHtml(t('set_ch_font_size_desc')),
           `<div class="segmented">
             ${[12, 13, 14, 15, 16].map((sz) => `<button class="seg-btn ${Math.round(Number(c.chat.font_size) || 13) === sz ? 'active' : ''}" data-chat-fs="${sz}">${sz}px</button>`).join('')}
-          </div>`
+          </div>`,
+          'ch_font_size'
         )}
         ${settingRow(
           Icons.smile(15),
@@ -18746,7 +19119,8 @@ function renderSettingsPane() {
           `<div class="segmented">
             <button class="seg-btn ${(Number(c.chat.emote_size) || 28) < 32 ? 'active' : ''}" data-chat-em="26">${escapeHtml(t('emote_normal'))}</button>
             <button class="seg-btn ${(Number(c.chat.emote_size) || 28) >= 32 ? 'active' : ''}" data-chat-em="34">${escapeHtml(t('emote_large'))}</button>
-          </div>`
+          </div>`,
+          'ch_emote_size'
         )}
         ${settingRow(
           Icons.menu(15),
@@ -18757,8 +19131,21 @@ function renderSettingsPane() {
             <button class="seg-btn ${(c.chat.message_density || 'normal') === 'compact' ? 'active' : ''}" data-chat-dens="compact">${escapeHtml(t('density_compact'))}</button>
             <button class="seg-btn ${(c.chat.message_density || 'normal') === 'normal' ? 'active' : ''}" data-chat-dens="normal">${escapeHtml(t('density_normal'))}</button>
             <button class="seg-btn ${(c.chat.message_density || 'normal') === 'cozy' ? 'active' : ''}" data-chat-dens="cozy">${escapeHtml(t('density_cozy'))}</button>
-          </div>`
+          </div>`,
+          'ch_msg_density'
         )}
+        ${settingRow(Icons.menu(15), '', escapeHtml(t('set_ch_split')), escapeHtml(t('set_ch_split_desc')), `<button class="switch ${c.chat.split_chat ? 'on' : ''}" data-ct="split_chat"></button>`, 'ch_split')}
+        ${settingRow(Icons.sun(15), '', escapeHtml(t('set_ch_colors')), escapeHtml(t('set_ch_colors_desc')), `<button class="switch ${c.chat.readable_username_colors !== false ? 'on' : ''}" data-ct="readable_username_colors"></button>`, 'ch_colors')}
+        ${settingRow(Icons.swap(15), '', escapeHtml(t('set_ch_rev')), escapeHtml(t('set_ch_rev_desc')), `<button class="switch ${c.chat.reverse_order ? 'on' : ''}" data-ct="reverse_order"></button>`, 'ch_rev')}
+        ${settingRow(Icons.clock(15), '', escapeHtml(t('set_ch_ts')), escapeHtml(t('set_ch_ts_desc')), `<button class="switch ${c.chat.timestamps ? 'on' : ''}" data-ct="timestamps"></button>`, 'ch_ts')}
+        ${settingRow(Icons.clock(15), '', escapeHtml(t('set_ch_ts_sec')), '', `<button class="switch ${c.chat.timestamps_seconds ? 'on' : ''}" data-ct="timestamps_seconds"></button>`, 'ch_ts_sec')}
+        ${settingRow(Icons.award(15), 'tone-amber', escapeHtml(t('set_ch_roles')), '', `<button class="switch ${c.chat.highlight_roles !== false ? 'on' : ''}" data-ct="highlight_roles"></button>`, 'ch_roles')}
+        ${settingRow(Icons.bell(15), 'tone-pink', escapeHtml(t('set_ch_mentions')), escapeHtml(t('set_ch_mentions_desc')), `<button class="switch ${c.chat.highlight_mentions_red !== false ? 'on' : ''}" data-ct="highlight_mentions_red"></button>`, 'ch_mentions')}
+        ${settingRow(Icons.terminal(15), '', escapeHtml(t('set_ch_bot_badge')), '', `<button class="switch ${c.chat.show_bot_badge !== false ? 'on' : ''}" data-ct="show_bot_badge"></button>`, 'ch_bot_badge')}
+      </div>`;
+    } else if (sub === 'behavior') {
+      bodyHtml = `<div class="settings-group">
+        ${settingsGroupHead(Icons.eye(14), escapeHtml(t('set_ch_sec_behav')))}
         ${settingRow(
           Icons.clock(15),
           'tone-purple',
@@ -18775,7 +19162,8 @@ function renderSettingsPane() {
                 ? `<input id="setChatDelaySec" type="number" min="1" max="60" value="${Math.max(1, Math.min(60, Number(c.chat.delay_seconds) || 5))}" class="pro-select small" style="width:64px;border:1px solid var(--border);border-radius:6px;padding:4px 8px" />`
                 : ''
             }
-          </div>`
+          </div>`,
+          'ch_delay'
         )}
         ${settingRow(
           Icons.pause(15),
@@ -18786,7 +19174,8 @@ function renderSettingsPane() {
             <option value="off" ${(c.chat.hover_pause_mode || 'leave') === 'off' ? 'selected' : ''}>${escapeHtml(t('delay_off'))}</option>
             <option value="leave" ${(c.chat.hover_pause_mode || 'leave') === 'leave' ? 'selected' : ''}>${escapeHtml(t('cs_hover_leave'))}</option>
             <option value="wheel" ${c.chat.hover_pause_mode === 'wheel' ? 'selected' : ''}>${escapeHtml(t('cs_hover_wheel'))}</option>
-          </select>`
+          </select>`,
+          'ch_hover_pause'
         )}
         ${settingRow(
           Icons.speed(15),
@@ -18799,41 +19188,34 @@ function renderSettingsPane() {
             <option value="4" ${c.chat.slow_rate_per_sec === 4 ? 'selected' : ''}>4 msg/s</option>
             <option value="2" ${c.chat.slow_rate_per_sec === 2 ? 'selected' : ''}>2 msg/s</option>
             <option value="1" ${c.chat.slow_rate_per_sec === 1 ? 'selected' : ''}>1 msg/s</option>
-          </select>`
+          </select>`,
+          'ch_slow'
         )}
-        ${settingRow(Icons.gift(15), 'tone-green', escapeHtml(t('set_ch_bonus')), escapeHtml(t('set_ch_bonus_desc')), `<button class="switch ${c.chat.auto_claim_channel_points ? 'on' : ''}" data-ct="auto_claim_channel_points"></button>`)}
-        ${settingRow(Icons.award(15), 'tone-purple', escapeHtml(t('set_ch_auto_drops')), escapeHtml(t('set_ch_auto_drops_desc')), `<button class="switch ${c.chat.auto_claim_drops_enabled ? 'on' : ''}" data-ct="auto_claim_drops_enabled"></button>`)}
-        ${settingRow(Icons.thumbtack(15), 'tone-accent', escapeHtml(t('set_ch_pinned')), escapeHtml(t('set_ch_pinned_desc')), `<button class="switch ${c.chat.show_pinned_messages !== false ? 'on' : ''}" data-ct="show_pinned_messages"></button>`)}
-        ${settingRow(Icons.poll(15), 'tone-amber', escapeHtml(t('set_ch_polls')), escapeHtml(t('set_ch_polls_desc')), `<button class="switch ${c.chat.show_polls_predictions !== false ? 'on' : ''}" data-ct="show_polls_predictions"></button>`)}
-        ${settingRow(Icons.train(15), 'tone-purple', escapeHtml(t('set_ch_hype_train')), escapeHtml(t('set_ch_hype_train_desc')), `<button class="switch ${c.chat.show_hype_train !== false ? 'on' : ''}" data-ct="show_hype_train"></button>`)}
-        ${settingRow(Icons.smile(15), 'tone-pink', escapeHtml(t('set_ch_7tv')), escapeHtml(t('set_ch_emotes_desc')), `<button class="switch ${c.chat.enable_7tv !== false ? 'on' : ''}" data-ct="enable_7tv"></button>`)}
+        ${settingRow(Icons.gift(15), 'tone-green', escapeHtml(t('set_ch_bonus')), escapeHtml(t('set_ch_bonus_desc')), `<button class="switch ${c.chat.auto_claim_channel_points ? 'on' : ''}" data-ct="auto_claim_channel_points"></button>`, 'ch_bonus')}
+        ${settingRow(Icons.award(15), 'tone-purple', escapeHtml(t('set_ch_auto_drops')), escapeHtml(t('set_ch_auto_drops_desc')), `<button class="switch ${c.chat.auto_claim_drops_enabled ? 'on' : ''}" data-ct="auto_claim_drops_enabled"></button>`, 'ch_auto_drops')}
+        ${settingRow(Icons.thumbtack(15), 'tone-accent', escapeHtml(t('set_ch_pinned')), escapeHtml(t('set_ch_pinned_desc')), `<button class="switch ${c.chat.show_pinned_messages !== false ? 'on' : ''}" data-ct="show_pinned_messages"></button>`, 'ch_pinned')}
+        ${settingRow(Icons.poll(15), 'tone-amber', escapeHtml(t('set_ch_polls')), escapeHtml(t('set_ch_polls_desc')), `<button class="switch ${c.chat.show_polls_predictions !== false ? 'on' : ''}" data-ct="show_polls_predictions"></button>`, 'ch_polls')}
+        ${settingRow(Icons.train(15), 'tone-purple', escapeHtml(t('set_ch_hype_train')), escapeHtml(t('set_ch_hype_train_desc')), `<button class="switch ${c.chat.show_hype_train !== false ? 'on' : ''}" data-ct="show_hype_train"></button>`, 'ch_hype_train')}
+        ${settingRow(Icons.smile(15), 'tone-pink', escapeHtml(t('set_ch_7tv')), escapeHtml(t('set_ch_emotes_desc')), `<button class="switch ${c.chat.enable_7tv !== false ? 'on' : ''}" data-ct="enable_7tv"></button>`, 'ch_7tv')}
         ${settingRow(Icons.smile(15), 'tone-pink', escapeHtml(t('set_ch_bttv')), '', `<button class="switch ${c.chat.enable_bttv !== false ? 'on' : ''}" data-ct="enable_bttv"></button>`)}
         ${settingRow(Icons.smile(15), 'tone-pink', escapeHtml(t('set_ch_ffz')), '', `<button class="switch ${c.chat.enable_ffz !== false ? 'on' : ''}" data-ct="enable_ffz"></button>`)}
-      </div>
-
-      <div class="settings-group">
-        ${settingsGroupHead(Icons.eye(14), escapeHtml(t('set_ch_sec_filt')))}
-        ${settingRow(Icons.menu(15), '', escapeHtml(t('set_ch_split')), escapeHtml(t('set_ch_split_desc')), `<button class="switch ${c.chat.split_chat ? 'on' : ''}" data-ct="split_chat"></button>`)}
-        ${settingRow(Icons.sun(15), '', escapeHtml(t('set_ch_colors')), escapeHtml(t('set_ch_colors_desc')), `<button class="switch ${c.chat.readable_username_colors !== false ? 'on' : ''}" data-ct="readable_username_colors"></button>`)}
-        ${settingRow(Icons.swap(15), '', escapeHtml(t('set_ch_rev')), escapeHtml(t('set_ch_rev_desc')), `<button class="switch ${c.chat.reverse_order ? 'on' : ''}" data-ct="reverse_order"></button>`)}
-        ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_ch_anon')), escapeHtml(t('set_ch_anon_desc')), `<button class="switch ${c.chat.anonymous_mode ? 'on' : ''}" data-ct="anonymous_mode"></button>`)}
-        ${settingRow(Icons.award(15), 'tone-amber', escapeHtml(t('set_ch_roles')), '', `<button class="switch ${c.chat.highlight_roles !== false ? 'on' : ''}" data-ct="highlight_roles"></button>`)}
-        ${settingRow(Icons.bell(15), 'tone-pink', escapeHtml(t('set_ch_mentions')), escapeHtml(t('set_ch_mentions_desc')), `<button class="switch ${c.chat.highlight_mentions_red !== false ? 'on' : ''}" data-ct="highlight_mentions_red"></button>`)}
-        ${settingRow(Icons.volume(15), '', escapeHtml(t('set_ch_sound')), '', `<button class="switch ${c.chat.sound_on_mention ? 'on' : ''}" data-ct="sound_on_mention"></button>`)}
-        ${settingRow(Icons.clock(15), '', escapeHtml(t('set_ch_ts')), escapeHtml(t('set_ch_ts_desc')), `<button class="switch ${c.chat.timestamps ? 'on' : ''}" data-ct="timestamps"></button>`)}
-        ${settingRow(Icons.clock(15), '', escapeHtml(t('set_ch_ts_sec')), '', `<button class="switch ${c.chat.timestamps_seconds ? 'on' : ''}" data-ct="timestamps_seconds"></button>`)}
+        ${settingRow(Icons.volume(15), '', escapeHtml(t('set_ch_sound')), '', `<button class="switch ${c.chat.sound_on_mention ? 'on' : ''}" data-ct="sound_on_mention"></button>`, 'ch_sound')}
         ${settingRow(Icons.reply(15), '', escapeHtml(t('set_ch_dbl_reply')), '', `<button class="switch ${c.chat.double_click_reply ? 'on' : ''}" data-ct="double_click_reply"></button>`)}
         ${settingRow(Icons.reply(15), '', escapeHtml(t('set_ch_reply_threads')), escapeHtml(t('set_ch_reply_threads_desc')), `<button class="switch ${c.chat.show_reply_threads !== false ? 'on' : ''}" data-ct="show_reply_threads"></button>`)}
-        ${settingRow(Icons.chat(15), '', escapeHtml(t('set_ch_deleted')), escapeHtml(t('set_ch_deleted_desc')), `<button class="switch ${c.chat.show_deleted_messages ? 'on' : ''}" data-ct="show_deleted_messages"></button>`)}
-        ${settingRow(Icons.zap(15), '', escapeHtml(t('set_ch_antispam')), escapeHtml(t('set_ch_antispam_desc')), `<button class="switch ${c.chat.anti_spam_collapse ? 'on' : ''}" data-ct="anti_spam_collapse"></button>`)}
+        ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_ch_anon')), escapeHtml(t('set_ch_anon_desc')), `<button class="switch ${c.chat.anonymous_mode ? 'on' : ''}" data-ct="anonymous_mode"></button>`, 'ch_anon')}
+      </div>`;
+    } else {
+      bodyHtml = `<div class="settings-group">
+        ${settingsGroupHead(Icons.eye(14), escapeHtml(t('set_ch_sec_clean')))}
+        ${settingRow(Icons.chat(15), '', escapeHtml(t('set_ch_deleted')), escapeHtml(t('set_ch_deleted_desc')), `<button class="switch ${c.chat.show_deleted_messages ? 'on' : ''}" data-ct="show_deleted_messages"></button>`, 'ch_deleted')}
+        ${settingRow(Icons.zap(15), '', escapeHtml(t('set_ch_antispam')), escapeHtml(t('set_ch_antispam_desc')), `<button class="switch ${c.chat.anti_spam_collapse ? 'on' : ''}" data-ct="anti_spam_collapse"></button>`, 'ch_antispam')}
         ${settingRow(Icons.shield(15), '', escapeHtml(t('set_ch_clutter')), escapeHtml(t('set_ch_clutter_desc')), `<button class="switch ${c.chat.hide_clutter_badges ? 'on' : ''}" data-ct="hide_clutter_badges"></button>`)}
         ${settingRow(Icons.megaphone(15), '', escapeHtml(t('set_ch_announce')), escapeHtml(t('set_ch_announce_desc')), `<button class="switch ${c.chat.hide_announcements ? 'on' : ''}" data-ct="hide_announcements"></button>`)}
         ${settingRow(Icons.info(15), '', escapeHtml(t('set_ch_sys')), '', `<button class="switch ${c.chat.hide_system_notices ? 'on' : ''}" data-ct="hide_system_notices"></button>`)}
-        ${settingRow(Icons.terminal(15), '', escapeHtml(t('set_ch_bot_badge')), '', `<button class="switch ${c.chat.show_bot_badge !== false ? 'on' : ''}" data-ct="show_bot_badge"></button>`)}
-        ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_ch_hide_bots')), escapeHtml(t('set_ch_hide_bots_desc')), `<button class="switch ${c.chat.hide_bots ? 'on' : ''}" data-ct="hide_bots"></button>`)}
+        ${settingRow(Icons.eyeOff(15), '', escapeHtml(t('set_ch_hide_bots')), escapeHtml(t('set_ch_hide_bots_desc')), `<button class="switch ${c.chat.hide_bots ? 'on' : ''}" data-ct="hide_bots"></button>`, 'ch_hide_bots')}
       </div>
 
-      <div class="settings-group">
+      <div class="settings-group" data-set-row="ch_filters">
         ${settingsGroupHead(Icons.shield(14), escapeHtml(t('cs_tab_filters')))}
         <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px">
           <div class="setting-label">${escapeHtml(t('cs_blocked_users'))}</div>
@@ -18857,7 +19239,14 @@ function renderSettingsPane() {
           </form>
         </div>
       </div>`;
+    }
+
+    pane.innerHTML = `
+      ${settingsHero(Icons.chat(20), escapeHtml(t('set_ch_hero_title')), escapeHtml(t('set_ch_hero_sub')))}
+      ${renderSettingsSubtabsHtml('chat')}
+      ${bodyHtml}`;
     restoreSettingsScroll();
+    bindSettingsSubtabsAndFlash(pane);
     $('setChatDelayMode')?.addEventListener('change', async (e) => {
       c.chat.delay_mode = Number(e.target.value);
       await persistConfig();
@@ -19075,14 +19464,14 @@ function renderSettingsPane() {
 
       <div class="settings-group">
         ${settingsGroupHead(Icons.sliders(14), escapeHtml(t('set_sys_sec_desktop')))}
-        ${settingRow(Icons.minimize(15), 'tone-accent', escapeHtml(t('set_sys_tray')), escapeHtml(t('set_sys_tray_desc')), `<button id="toggleMinimizeTray" class="switch ${trayOn ? 'on' : ''}"></button>`)}
-        ${settingRow(Icons.zap(15), 'tone-green', escapeHtml(t('set_sys_startup')), escapeHtml(t('set_sys_startup_desc')), `<button id="toggleLaunchStartup" class="switch ${startupOn ? 'on' : ''}"></button>`)}
+        ${settingRow(Icons.minimize(15), 'tone-accent', escapeHtml(t('set_sys_tray')), escapeHtml(t('set_sys_tray_desc')), `<button id="toggleMinimizeTray" class="switch ${trayOn ? 'on' : ''}"></button>`, 'sys_tray')}
+        ${settingRow(Icons.zap(15), 'tone-green', escapeHtml(t('set_sys_startup')), escapeHtml(t('set_sys_startup_desc')), `<button id="toggleLaunchStartup" class="switch ${startupOn ? 'on' : ''}"></button>`, 'sys_startup')}
       </div>
 
       <div class="settings-group">
         ${settingsGroupHead(Icons.terminal(14), escapeHtml(t('set_sys_sec_diag')))}
-        ${settingRow(Icons.download(15), 'tone-accent', escapeHtml(t('set_sys_auto_update')), escapeHtml(t('set_sys_auto_update_desc')), `<button id="toggleAutoUpdate" class="switch ${autoUpdOn ? 'on' : ''}"></button>`)}
-        ${settingRow(Icons.terminal(15), 'tone-accent', escapeHtml(t('set_sys_logs')), escapeHtml(t('set_sys_logs_desc')), `<button id="toggleDebugLogs" class="switch ${diagOn ? 'on' : ''}"></button>`)}
+        ${settingRow(Icons.download(15), 'tone-accent', escapeHtml(t('set_sys_auto_update')), escapeHtml(t('set_sys_auto_update_desc')), `<button id="toggleAutoUpdate" class="switch ${autoUpdOn ? 'on' : ''}"></button>`, 'sys_update')}
+        ${settingRow(Icons.terminal(15), 'tone-accent', escapeHtml(t('set_sys_logs')), escapeHtml(t('set_sys_logs_desc')), `<button id="toggleDebugLogs" class="switch ${diagOn ? 'on' : ''}"></button>`, 'sys_logs')}
         ${settingRow(Icons.hardDrive(15), 'tone-purple', escapeHtml(t('set_sys_storage')), escapeHtml(state.isPortable ? t('set_sys_portable') : t('set_sys_installed')), `<span style="font-size:12px;color:var(--muted)">${escapeHtml(state.dataDir)}</span>`)}
         ${settingRow(Icons.server(15), 'tone-green', escapeHtml(t('set_sys_proxy')), escapeHtml(t('set_sys_proxy_desc')), `<span class="status-chip ok" style="font-family:ui-monospace,monospace">127.0.0.1:${state.proxyPort}</span>`)}
         ${settingRow(Icons.info(15), '', escapeHtml(t('set_sys_ver')), 'XtraPlus Desktop — AGPLv3', `<span class="proxy-chip">v${escapeHtml(state.version)}</span>`)}
@@ -19099,9 +19488,12 @@ function renderSettingsPane() {
             <button id="btnExportFullBackup" class="btn primary small">${Icons.download(13)}<span>${escapeHtml(t('set_export'))}</span></button>
             <button id="btnImportFullBackup" class="btn secondary small">${Icons.upload(13)}<span>${escapeHtml(t('set_import'))}</span></button>
             <input id="fullBackupImportFile" type="file" accept=".json" class="hidden" />
-          </div>`
+          </div>`,
+          'sys_backup'
         )}
       </div>`;
+    restoreSettingsScroll();
+    bindSettingsSubtabsAndFlash(pane);
     $('toggleMinimizeTray').onclick = async () => {
       state.config.ui.minimize_to_tray = !Boolean(state.config.ui.minimize_to_tray);
       await persistConfig();
@@ -22262,6 +22654,74 @@ function bindTauriEvents() {
     syncPowerSaveBlocker();
     syncMediaSession();
   });
+
+  listen('window-fullscreen-changed', (ev) => {
+    const isWinFs = Boolean(ev.payload?.fullscreen);
+    if (!isWinFs) {
+      if (state.borderlessFullscreen || document.documentElement.classList.contains('is-borderless-fs')) {
+        state.borderlessFullscreen = false;
+        document.documentElement.classList.remove('is-borderless-fs');
+      }
+      syncFullscreenUi(Boolean(document.fullscreenElement));
+      return;
+    }
+    if (document.fullscreenElement || Date.now() < (state._nativeFsPendingUntil || 0)) return;
+    if (state.view === 'watch' || IS_POPOUT_WINDOW || state.borderlessFullscreen) {
+      state.borderlessFullscreen = true;
+      document.documentElement.classList.add('is-borderless-fs');
+      syncFullscreenUi(true);
+    }
+  });
+}
+
+function isAppFullscreen() {
+  return Boolean(document.fullscreenElement || state.borderlessFullscreen);
+}
+
+function syncFullscreenUi(isFs) {
+  const btn = $('btnFullscreen');
+  if (btn) btn.innerHTML = isFs ? Icons.minimize(20) : Icons.maximize(20);
+  if (isFs) {
+    $('videoStage')?._scheduleHudAutoHide?.();
+    $('msGrid')?._scheduleHudAutoHide?.();
+  }
+}
+
+function enterAppFullscreen() {
+  if (state.config?.player?.native_fullscreen_mode) {
+    state._nativeFsPendingUntil = Date.now() + 1500;
+    $('watchLayout')?.requestFullscreen?.()?.catch?.(() => {
+      state._nativeFsPendingUntil = 0;
+    });
+    return;
+  }
+  state.borderlessFullscreen = true;
+  document.documentElement.classList.add('is-borderless-fs');
+  syncFullscreenUi(true);
+  invoke('set_window_fullscreen', {
+    enabled: true,
+    id: IS_POPOUT_WINDOW ? POPOUT_ID : '',
+  }).catch(() => {});
+}
+
+function exitAppFullscreen() {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  }
+  if (state.borderlessFullscreen || document.documentElement.classList.contains('is-borderless-fs')) {
+    state.borderlessFullscreen = false;
+    document.documentElement.classList.remove('is-borderless-fs');
+    syncFullscreenUi(Boolean(document.fullscreenElement));
+    invoke('set_window_fullscreen', {
+      enabled: false,
+      id: IS_POPOUT_WINDOW ? POPOUT_ID : '',
+    }).catch(() => {});
+  }
+}
+
+function toggleAppFullscreen() {
+  if (isAppFullscreen()) exitAppFullscreen();
+  else enterAppFullscreen();
 }
 
 const SIDEBAR_AUTO_COLLAPSE_WIDTH = 1200;
@@ -24359,17 +24819,11 @@ function bindEvents() {
   };
 
   $('btnFullscreen').onclick = () => {
-    const layout = $('watchLayout');
-    if (document.fullscreenElement) document.exitFullscreen();
-    else layout.requestFullscreen?.();
+    toggleAppFullscreen();
   };
   document.addEventListener('fullscreenchange', () => {
-    const isFs = Boolean(document.fullscreenElement);
-    $('btnFullscreen').innerHTML = isFs ? Icons.minimize(20) : Icons.maximize(20);
-    if (isFs) {
-      $('videoStage')?._scheduleHudAutoHide?.();
-      $('msGrid')?._scheduleHudAutoHide?.();
-    }
+    state._nativeFsPendingUntil = 0;
+    syncFullscreenUi(isAppFullscreen());
   });
 
   $('btnWatchFollow').onclick = () => state.activeStream && toggleFollow(state.activeStream, state.followingActiveChannel);
@@ -24421,7 +24875,7 @@ function bindEvents() {
     loadChannelLowerTab(true);
   };
   $('btnWatchMini').onclick = () => {
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (isAppFullscreen()) exitAppFullscreen();
     navigate(state.lastNonWatchView || 'home');
   };
   $('btnStopStream').onclick = () => stopMainPlayer();
@@ -25280,6 +25734,21 @@ function bindEvents() {
     if (e.key === 'Escape' && !$('shortcutsModal')?.classList.contains('hidden')) {
       e.preventDefault();
       closeShortcutsModal();
+      return;
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented && state.borderlessFullscreen) {
+      if (!$('emotePicker')?.classList.contains('hidden')) {
+        e.preventDefault();
+        $('emotePicker').classList.add('hidden');
+        return;
+      }
+      if (!$('playerSettingsMenu')?.classList.contains('hidden')) {
+        e.preventDefault();
+        $('playerSettingsMenu').classList.add('hidden');
+        return;
+      }
+      e.preventDefault();
+      exitAppFullscreen();
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -26608,6 +27077,13 @@ function updatePopoutTopBarMeta(stream) {
     if (stream.avatar_url) {
       av.src = stream.avatar_url;
       av.classList.remove('hidden');
+      if (IS_POPOUT_WINDOW && POPOUT_ID) {
+        invoke('popout_update_icon', {
+          id: POPOUT_ID,
+          avatar_url: stream.avatar_url,
+          channel_name: stream.channel_name || stream.channel_login || '',
+        }).catch(() => {});
+      }
     } else {
       av.classList.add('hidden');
     }
@@ -26619,7 +27095,7 @@ function setupPopoutTopBar(sess) {
   const btnPin = $('btnPopoutPin');
   const btnRet = $('btnPopoutReturn');
   if (btnPin) {
-    btnPin.innerHTML = Icons.thumbtack(15);
+    btnPin.innerHTML = Icons.thumbtack(20);
     btnPin.title = t('popout_pin');
     btnPin.onclick = async () => {
       state.popoutPinned = await invoke('popout_set_always_on_top', {
@@ -26630,7 +27106,7 @@ function setupPopoutTopBar(sess) {
     };
   }
   if (btnRet) {
-    btnRet.innerHTML = Icons.externalLink(15);
+    btnRet.innerHTML = Icons.externalLink(20);
     btnRet.title = t('popout_return_main');
     btnRet.onclick = () => {
       invoke('popout_return_to_main', {

@@ -309,6 +309,12 @@ pub struct PlayerConfig {
     /// Enhanced video sharpness (routes video through Chromium's GPU compositor scaler instead of soft Windows MPO bilinear downscaling; OFF by default)
     #[serde(default)]
     pub enhanced_sharpness: bool,
+    /// Use native HTML5 requestFullscreen instead of borderless Electron window fullscreen (OFF by default: borderless fullscreen avoids Windows DWM/MPO stutter with chat)
+    #[serde(default)]
+    pub native_fullscreen_mode: bool,
+    /// Compatible video rendering mode on Windows (disables Chromium DirectComposition on next launch to avoid fullscreen+chat GPU stutter on some NVIDIA/Windows setups; OFF by default)
+    #[serde(default)]
+    pub compat_video_render: bool,
     /// Multi-Stream quality profile: "auto" (PC default) | "potato" | "low" | "medium" | "balanced" | "high" | "max" | "custom"
     #[serde(default = "default_ms_quality_profile")]
     pub multistream_quality_profile: String,
@@ -352,6 +358,8 @@ impl Default for PlayerConfig {
             buffer_preset: default_buffer_preset(),
             last_selected_quality: String::new(),
             enhanced_sharpness: false,
+            native_fullscreen_mode: false,
+            compat_video_render: false,
             multistream_quality_profile: default_ms_quality_profile(),
             multistream_custom_caps: default_ms_custom_caps(),
         }
@@ -1033,6 +1041,8 @@ mod tests {
         assert_eq!(cfg.player.default_quality, "best");
         assert!(cfg.player.last_selected_quality.is_empty());
         assert!(!cfg.player.enhanced_sharpness);
+        assert!(!cfg.player.native_fullscreen_mode);
+        assert!(!cfg.player.compat_video_render);
         assert_eq!(cfg.player.multistream_quality_profile, "auto");
         assert_eq!(cfg.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
         assert!(!cfg.chat.auto_claim_drops_enabled);
@@ -1059,6 +1069,8 @@ mod tests {
             p.remove("buffer_preset");
             p.remove("last_selected_quality");
             p.remove("enhanced_sharpness");
+            p.remove("native_fullscreen_mode");
+            p.remove("compat_video_render");
             p.remove("multistream_quality_profile");
             p.remove("multistream_custom_caps");
         }
@@ -1078,6 +1090,8 @@ mod tests {
         assert_eq!(parsed.player.buffer_preset, "default");
         assert!(parsed.player.last_selected_quality.is_empty());
         assert!(!parsed.player.enhanced_sharpness);
+        assert!(!parsed.player.native_fullscreen_mode);
+        assert!(!parsed.player.compat_video_render);
         assert_eq!(parsed.player.multistream_quality_profile, "auto");
         assert_eq!(parsed.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
         assert!(!parsed.chat.auto_claim_drops_enabled);

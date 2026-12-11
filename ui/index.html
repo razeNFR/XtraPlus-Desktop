@@ -799,7 +799,14 @@
         <!-- SETTINGS VIEW -->
         <section id="view-settings" class="view-section">
           <div class="settings-shell">
-            <aside class="settings-nav" id="settingsNav"></aside>
+            <div class="settings-nav-col">
+              <div class="settings-search-box">
+                <span id="settingsSearchIco" class="settings-search-ico"></span>
+                <input id="settingsSearchInput" class="settings-search-input" type="text" data-i18n-placeholder="set_search_ph" placeholder="Rechercher un paramètre…" autocomplete="off" />
+                <button type="button" id="btnSettingsSearchClear" class="settings-search-clear hidden" data-i18n-title="clear" title="Effacer">×</button>
+              </div>
+              <aside class="settings-nav" id="settingsNav"></aside>
+            </div>
             <div id="settingsPane" class="settings-pane"></div>
           </div>
         </section>

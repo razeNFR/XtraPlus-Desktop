@@ -12,6 +12,7 @@ const {
   Menu,
   Tray,
   net,
+  nativeImage,
   nativeTheme,
   powerSaveBlocker,
 } = require('electron');
@@ -27,9 +28,49 @@ const { pathToFileURL } = require('url');
 // ---------------------------------------------------------------------------
 // Chromium / GPU / HEVC / Audio / Playback switches (MUST run before app.whenReady)
 // ---------------------------------------------------------------------------
+function getCompatRenderFlagPath() {
+  try {
+    return path.join(app.getPath('userData'), 'compat-render.json');
+  } catch (_) {
+    return '';
+  }
+}
+
+function readCompatVideoRenderFlag() {
+  try {
+    const p = getCompatRenderFlagPath();
+    if (!p || !fs.existsSync(p)) return false;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return Boolean(raw && raw.compat_video_render);
+  } catch (_) {
+    return false;
+  }
+}
+
+function writeCompatVideoRenderFlag(enabled) {
+  if (SMOKE_TEST) return;
+  try {
+    const p = getCompatRenderFlagPath();
+    if (!p) return;
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ compat_video_render: Boolean(enabled) }), 'utf8');
+  } catch (_) {}
+}
+
+const COMPAT_VIDEO_RENDER = !process.argv.includes('--smoke-test') && readCompatVideoRenderFlag();
+
 app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch(
+  'disable-features',
+  COMPAT_VIDEO_RENDER
+    ? 'CalculateNativeWinOcclusion,DirectCompositionVideoOverlays'
+    : 'CalculateNativeWinOcclusion'
+);
+if (COMPAT_VIDEO_RENDER) {
+  app.commandLine.appendSwitch('disable-direct-composition');
+  app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
+}
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('enable-accelerated-video-decode');
@@ -79,7 +120,102 @@ let windowStateSaveTimer = null;
 
 let pipSession = null;
 const popoutWindows = new Map();
+const popoutIconCache = new Map(); // avatarUrl -> { image, icoPath }
 let popoutSeq = 1;
+
+function buildCircularIconBuffers(rawBuf) {
+  try {
+    const src = nativeImage.createFromBuffer(rawBuf);
+    if (!src || src.isEmpty()) return null;
+    const size = 64;
+    const resized = src.resize({ width: size, height: size, quality: 'best' });
+    const bmp = Buffer.from(resized.toBitmap());
+    if (bmp.length !== size * size * 4) return null;
+
+    const c = (size - 1) / 2; // 31.5
+    const r = size / 2 - 1.5; // 30.5
+    for (let y = 0; y < size; y++) {
+      const dy = y - c;
+      for (let x = 0; x < size; x++) {
+        const dx = x - c;
+        const d = Math.hypot(dx, dy);
+        const idx = (y * size + x) * 4;
+        if (d >= r + 0.7) {
+          bmp[idx] = 0;
+          bmp[idx + 1] = 0;
+          bmp[idx + 2] = 0;
+          bmp[idx + 3] = 0;
+        } else if (d > r - 0.7) {
+          const cov = Math.max(0, Math.min(1, (r + 0.7 - d) / 1.4));
+          bmp[idx] = Math.round(bmp[idx] * cov);
+          bmp[idx + 1] = Math.round(bmp[idx + 1] * cov);
+          bmp[idx + 2] = Math.round(bmp[idx + 2] * cov);
+          bmp[idx + 3] = Math.round(bmp[idx + 3] * cov);
+        }
+      }
+    }
+    const image = nativeImage.createFromBitmap(bmp, { width: size, height: size });
+    const pngBuf = image.toPNG();
+    if (!pngBuf || pngBuf.length < 16) return null;
+
+    // Standard Windows ICO wrapper embedding 64x64 RGBA PNG directly
+    const icoBuf = Buffer.alloc(22 + pngBuf.length);
+    icoBuf.writeUInt16LE(0, 0);
+    icoBuf.writeUInt16LE(1, 2);
+    icoBuf.writeUInt16LE(1, 4);
+    icoBuf[6] = size;
+    icoBuf[7] = size;
+    icoBuf[8] = 0;
+    icoBuf[9] = 0;
+    icoBuf.writeUInt16LE(1, 10);
+    icoBuf.writeUInt16LE(32, 12);
+    icoBuf.writeUInt32LE(pngBuf.length, 14);
+    icoBuf.writeUInt32LE(22, 18);
+    pngBuf.copy(icoBuf, 22);
+    return { image, icoBuf };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function applyPopoutStreamerIcon(win, login, channelName, avatarUrl) {
+  if (!win || win.isDestroyed()) return;
+  const url = String(avatarUrl || '').trim();
+  if (!url || !/^https?:\/\//i.test(url)) return;
+  const safeLogin = String(login || 'stream')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_');
+  const appId = `com.xtraplus.desktop.popout.${safeLogin}`;
+  const displayName = `${channelName || login} — XtraPlus Desktop`;
+
+  try {
+    let cached = popoutIconCache.get(url);
+    if (!cached || !fs.existsSync(cached.icoPath)) {
+      const resp = await net.fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (!resp.ok) return;
+      const arrBuf = await resp.arrayBuffer();
+      const built = buildCircularIconBuffers(Buffer.from(arrBuf));
+      if (!built) return;
+      const dir = path.join(os.tmpdir(), 'xtraplus-popout-icons');
+      fs.mkdirSync(dir, { recursive: true });
+      const hash8 = crypto.createHash('sha1').update(url).digest('hex').slice(0, 8);
+      const icoPath = path.join(dir, `${safeLogin}_${hash8}.ico`);
+      fs.writeFileSync(icoPath, built.icoBuf);
+      cached = { image: built.image, icoPath };
+      popoutIconCache.set(url, cached);
+    }
+    if (win.isDestroyed()) return;
+    win.setIcon(cached.image);
+    if (process.platform === 'win32' && typeof win.setAppDetails === 'function') {
+      win.setAppDetails({
+        appId,
+        appIconPath: cached.icoPath,
+        appIconIndex: 0,
+        relaunchDisplayName: displayName,
+      });
+    }
+  } catch (_) {}
+}
 
 let backendProc = null;
 let backendPort = 0;
@@ -369,6 +505,7 @@ function loadWindowState() {
 
 function saveWindowStateNow(win) {
   if (!win || win.isDestroyed() || SMOKE_TEST) return;
+  if (win.isFullScreen()) return;
   try {
     const normal = typeof win.getNormalBounds === 'function' ? win.getNormalBounds() : win.getBounds();
     const state = {
@@ -468,6 +605,9 @@ function handleSyncDesktopPrefs(args = {}) {
   if (typeof args.minimize_to_tray === 'boolean') {
     minimizeToTray = args.minimize_to_tray;
   }
+  if (typeof args.compat_video_render === 'boolean') {
+    writeCompatVideoRenderFlag(args.compat_video_render);
+  }
   if (typeof args.tray_open_label === 'string' && args.tray_open_label.trim()) {
     trayLabels.open = args.tray_open_label.trim();
   }
@@ -537,6 +677,17 @@ function createMainWindow() {
   mainWindow.on('move', () => scheduleSaveWindowState(mainWindow));
   mainWindow.on('maximize', () => scheduleSaveWindowState(mainWindow));
   mainWindow.on('unmaximize', () => scheduleSaveWindowState(mainWindow));
+  mainWindow.on('enter-full-screen', () => {
+    emitToWindow(mainWindow, 'window-fullscreen-changed', { fullscreen: true });
+  });
+  mainWindow.on('leave-full-screen', () => {
+    const restoreMax = Boolean(mainWindow._wasMaximizedBeforeFs);
+    mainWindow._wasMaximizedBeforeFs = false;
+    if (restoreMax && !mainWindow.isDestroyed() && !mainWindow.isMaximized()) {
+      try { mainWindow.maximize(); } catch (_) {}
+    }
+    emitToWindow(mainWindow, 'window-fullscreen-changed', { fullscreen: false });
+  });
 
   mainWindow.on('close', (e) => {
     saveWindowStateNow(mainWindow);
@@ -965,6 +1116,29 @@ function handleOpenStreamPopout(args = {}) {
   });
   win.setMenuBarVisibility(false);
 
+  // Give each streamer popout its own Windows taskbar identity & apply circular streamer avatar icon
+  const safePopLogin = login.replace(/[^a-z0-9_-]/g, '_');
+  const cachedIcon = session.avatar_url ? popoutIconCache.get(session.avatar_url) : null;
+  if (cachedIcon && cachedIcon.image && fs.existsSync(cachedIcon.icoPath)) {
+    try { win.setIcon(cachedIcon.image); } catch (_) {}
+  }
+  if (process.platform === 'win32' && typeof win.setAppDetails === 'function') {
+    try {
+      const details = {
+        appId: `com.xtraplus.desktop.popout.${safePopLogin}`,
+        relaunchDisplayName: `${channelName} — XtraPlus Desktop`,
+      };
+      if (cachedIcon && fs.existsSync(cachedIcon.icoPath)) {
+        details.appIconPath = cachedIcon.icoPath;
+        details.appIconIndex = 0;
+      }
+      win.setAppDetails(details);
+    } catch (_) {}
+  }
+  if (session.avatar_url) {
+    applyPopoutStreamerIcon(win, login, channelName, session.avatar_url).catch(() => {});
+  }
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
       shell.openExternal(url).catch(() => {});
@@ -987,6 +1161,18 @@ function handleOpenStreamPopout(args = {}) {
   win.once('ready-to-show', revealPopout);
   setTimeout(revealPopout, 700);
 
+  win.on('enter-full-screen', () => {
+    emitToWindow(win, 'window-fullscreen-changed', { fullscreen: true });
+  });
+  win.on('leave-full-screen', () => {
+    const restoreMax = Boolean(win._wasMaximizedBeforeFs);
+    win._wasMaximizedBeforeFs = false;
+    if (restoreMax && !win.isDestroyed() && !win.isMaximized()) {
+      try { win.maximize(); } catch (_) {}
+    }
+    emitToWindow(win, 'window-fullscreen-changed', { fullscreen: false });
+  });
+
   win.on('closed', () => {
     popoutWindows.delete(popoutId);
     callRustRpc('popout_disconnect_chat', { session_id: popoutId }).catch(() => {});
@@ -998,6 +1184,20 @@ function handleOpenStreamPopout(args = {}) {
 
   win.loadURL(`xtra://app/index.html?popout=${encodeURIComponent(popoutId)}`);
   return { id: popoutId, already_open: false };
+}
+
+function handlePopoutUpdateIcon(args = {}) {
+  const id = String(args.id || '');
+  const entry = popoutWindows.get(id);
+  if (!entry || !entry.win || entry.win.isDestroyed()) return false;
+  const av = String(args.avatar_url || args.avatarUrl || '').trim();
+  const name = String(args.channel_name || args.channelName || entry.session.channel_name || entry.session.channel_login);
+  if (av && av !== entry.session.avatar_url) {
+    entry.session.avatar_url = av;
+    applyPopoutStreamerIcon(entry.win, entry.session.channel_login, name, av).catch(() => {});
+    return true;
+  }
+  return false;
 }
 
 function handlePopoutHandoffReady(args = {}) {
@@ -1053,6 +1253,22 @@ function handlePopoutSetAlwaysOnTop(args = {}) {
   const next = Boolean(args.enabled);
   entry.win.setAlwaysOnTop(next, 'floating');
   return next;
+}
+
+function handleSetWindowFullscreen(ev, args = {}) {
+  const id = String(args?.id || '');
+  let targetWin = id ? popoutWindows.get(id)?.win : null;
+  if (!targetWin && ev && ev.sender) {
+    targetWin = BrowserWindow.fromWebContents(ev.sender);
+  }
+  if (!targetWin) targetWin = mainWindow;
+  if (!targetWin || targetWin.isDestroyed()) return false;
+  const want = Boolean(args?.enabled);
+  if (want && !targetWin.isFullScreen()) {
+    targetWin._wasMaximizedBeforeFs = targetWin.isMaximized();
+  }
+  targetWin.setFullScreen(want);
+  return targetWin.isFullScreen();
 }
 
 function handlePopoutToggleFullscreen(args = {}) {
@@ -1467,7 +1683,7 @@ async function handleDownloadAndInstallUpdate(args = {}) {
 // ---------------------------------------------------------------------------
 // IPC Router (matches every Tauri invoke() call 1:1)
 // ---------------------------------------------------------------------------
-ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
+ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
   switch (cmd) {
     case 'open_web_login':
       return handleOpenWebLogin();
@@ -1529,6 +1745,7 @@ ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
       return {
         electron: process.versions.electron || '',
         chrome: process.versions.chrome || '',
+        compatVideoRender: Boolean(COMPAT_VIDEO_RENDER),
         gpuFeatures,
         gpuDevice: gpuInfo?.gpuDevice?.[0] || null,
         auxAttributes: gpuInfo?.auxAttributes || null,
@@ -1546,6 +1763,8 @@ ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
       }));
     case 'popout_handoff_ready':
       return handlePopoutHandoffReady(args);
+    case 'popout_update_icon':
+      return handlePopoutUpdateIcon(args);
     case 'focus_stream_popout':
       return handleFocusStreamPopout(args);
     case 'close_stream_popout':
@@ -1554,6 +1773,8 @@ ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
       return handlePopoutSetAlwaysOnTop(args);
     case 'popout_toggle_fullscreen':
       return handlePopoutToggleFullscreen(args);
+    case 'set_window_fullscreen':
+      return handleSetWindowFullscreen(ev, args);
     case 'popout_adjust_width':
       return handlePopoutAdjustWidth(args);
     case 'popout_return_to_main':
@@ -1568,6 +1789,25 @@ ipcMain.handle('xtra:invoke', async (_ev, cmd, args = {}) => {
       return setPowerSaveBlock(Boolean(args?.active));
     case 'sync_desktop_prefs':
       return handleSyncDesktopPrefs(args || {});
+    case 'relaunch_app': {
+      if (SMOKE_TEST) return false;
+      quittingApp = true;
+      setPowerSaveBlock(false);
+      destroyTray();
+      if (pipWindow && !pipWindow.isDestroyed()) {
+        try { pipWindow.destroy(); } catch (_) {}
+      }
+      for (const entry of Array.from(popoutWindows.values())) {
+        if (entry.win && !entry.win.isDestroyed()) {
+          try { entry.win.destroy(); } catch (_) {}
+        }
+      }
+      popoutWindows.clear();
+      stopBackend();
+      app.relaunch();
+      app.exit(0);
+      return true;
+    }
     case 'copy_to_clipboard':
       if (typeof args.text === 'string') {
         clipboard.writeText(args.text);
