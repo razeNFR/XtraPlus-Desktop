@@ -412,6 +412,7 @@
                   </div>
                 </div>
                 <div id="videoOfflineOverlay" class="video-offline-overlay hidden"></div>
+                <div id="videoOfflineGraceBanner" class="video-offline-grace hidden"></div>
                 <div id="audioOnlyOverlay" class="audio-only-overlay hidden"></div>
                 <div id="videoPipPlaceholder" class="video-pip-placeholder hidden"></div>
                 <div id="videoPopoutPlaceholder" class="video-pip-placeholder video-popout-placeholder hidden"></div>
@@ -594,6 +595,7 @@
                 <div class="chat-header-center">
                   <span id="chatStatusDot" class="status-dot"></span>
                   <span id="chatHeaderTitle" class="chat-title" data-i18n="chat_title">Chat du stream</span>
+                  <span id="chatReplayBadge" class="chat-replay-badge hidden">VOD</span>
                 </div>
                 <div class="chat-header-actions">
                   <button id="btnChatSideSwap" class="icon-btn small" data-i18n-title="tt_swap_chat" title="Inverser côté gauche / droite"></button>
@@ -629,6 +631,9 @@
 
               <!-- Floating Reply Parent Tooltip -->
               <div id="chatReplyTooltip" class="chat-reply-tooltip hidden"></div>
+
+              <!-- VOD / Live DVR Replay Info Notice (e.g. local DVR or VODs disabled) -->
+              <div id="chatReplayNotice" class="chat-replay-notice hidden"></div>
 
               <div id="chatMessages" class="chat-messages"></div>
 
@@ -684,6 +689,7 @@
                   <div id="chatRoomStateBar" class="chat-roomstate-bar hidden"></div>
                   <div class="chat-input-box">
                     <div id="chatSlowProgress" class="chat-slow-progress hidden"></div>
+                    <span id="chatReadonlyLock" class="chat-readonly-lock hidden" aria-hidden="true"></span>
                     <div id="chatInput" class="chat-rich-input is-empty" contenteditable="true" role="textbox" aria-multiline="false" spellcheck="true" data-i18n-placeholder="chat_input" placeholder="Envoyer un message"></div>
                     <button type="button" id="btnEmotePicker" class="chat-in-btn" data-i18n-title="tt_emotes" title="Emotes"></button>
                   </div>
@@ -762,9 +768,11 @@
                 <button class="seg-btn active" data-cat="ALL" data-i18n="logs_all">Tous</button>
                 <button class="seg-btn" data-cat="ADBLOCK">Adblock</button>
                 <button class="seg-btn" data-cat="SWAP">Swap</button>
+                <button class="seg-btn" data-cat="BUFFER">Buffer</button>
                 <button class="seg-btn" data-cat="HLS">HLS</button>
                 <button class="seg-btn" data-cat="DVR">DVR</button>
                 <button class="seg-btn" data-cat="VOD">VOD</button>
+                <button class="seg-btn" data-cat="DISCORD">Discord</button>
                 <button class="seg-btn" data-cat="PREVIEW" data-i18n="logs_previews">Aperçus</button>
                 <button class="seg-btn" data-cat="POINTS">Points/Drops</button>
                 <button class="seg-btn" data-cat="NET" data-i18n="logs_network">Réseau</button>

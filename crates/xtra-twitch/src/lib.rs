@@ -58,6 +58,40 @@ pub struct LiveDvrInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VodCommentEmote {
+    pub id: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VodChatComment {
+    pub id: String,
+    pub offset_ms: i64,
+    pub timestamp_ms: i64,
+    pub sender_id: String,
+    pub sender_login: String,
+    pub sender_display: String,
+    pub color_rgb: [u8; 3],
+    pub raw_color_rgb: [u8; 3],
+    pub badges: Vec<String>,
+    pub badge_pairs: Vec<(String, String)>,
+    pub text: String,
+    pub twitch_emotes: Vec<VodCommentEmote>,
+    pub is_mod: bool,
+    pub is_vip: bool,
+    pub is_broadcaster: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VodCommentsPage {
+    pub comments: Vec<VodChatComment>,
+    pub next_cursor: Option<String>,
+    /// Preserved as Option<bool> to match XtraPlus Android PR 1.4.19 (`hasNextPage != false`).
+    pub has_next_page: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewedVodInfo {
     pub id: String,
     pub title: String,
@@ -1653,30 +1687,87 @@ impl TwitchClient {
         use_android_client: bool,
         include_account_token: bool,
     ) -> Result<PlaybackToken> {
+        self.fetch_stream_playback_token_ex(
+            channel_login,
+            platform,
+            player_type,
+            use_android_client,
+            include_account_token,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Extended PlaybackAccessToken fetcher supporting:
+    /// - Exact `TwitchApiHelper.kt` Client-ID <-> OAuth token separation (NEVER sends `code_token` with `kimne78...` or `web_token` with `ue6666...`/`kd1unb...`!)
+    /// - Explicit `client_id_override` (e.g. `DEVICE_AUTH_CLIENT_ID` `ue6666...` for Android TV `android/autoplay` parity)
+    /// - `with_random_device_id`: injects a fresh random 32-hex `X-Device-Id` (exact `PlayerRepository.kt:132` parity for Classic Swap backup isolation!)
+    pub async fn fetch_stream_playback_token_ex(
+        &self,
+        channel_login: &str,
+        platform: &str,
+        player_type: &str,
+        use_android_client: bool,
+        include_account_token: bool,
+        client_id_override: Option<&str>,
+        with_random_device_id: bool,
+    ) -> Result<PlaybackToken> {
+        let mut effective_client_id = client_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if use_android_client {
+                self.android_client_id.as_str()
+            } else {
+                self.web_client_id.as_str()
+            });
+
+        // Exact XtraPlus TwitchApiHelper.kt:232-244 & 372-383 parity:
+        // - Web client (`kimne78...`): ONLY `web_token` (NEVER `code_token`, which belongs to `ue6666...` -> HTTP 401!)
+        // - Android client: ONLY `code_token` paired with `DEVICE_AUTH_CLIENT_ID` (`ue6666...`) — NEVER `web_token`!
         let tok = if include_account_token {
-            self.web_token.as_deref().or(self.code_token.as_deref())
+            if use_android_client || effective_client_id == DEVICE_AUTH_CLIENT_ID {
+                let code = self.code_token.as_deref().filter(|s| !s.is_empty());
+                if code.is_some() && effective_client_id != DEVICE_AUTH_CLIENT_ID {
+                    effective_client_id = DEVICE_AUTH_CLIENT_ID;
+                }
+                code
+            } else {
+                self.web_token.as_deref().filter(|s| !s.is_empty())
+            }
         } else {
             None
         };
+
         let first = self
             .fetch_stream_playback_token_inner(
                 channel_login,
                 platform,
                 player_type,
-                use_android_client,
+                effective_client_id,
                 tok,
+                with_random_device_id,
             )
             .await?;
 
         // Exact XtraPlus PlayerRepository.kt:104 — if authenticated token came back `forbidden:true`, retry anonymously!
         if tok.is_some() && first.value.contains("\"forbidden\":true") {
+            let anon_cid = client_id_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if use_android_client {
+                    self.android_client_id.as_str()
+                } else {
+                    self.web_client_id.as_str()
+                });
             if let Ok(anon) = self
                 .fetch_stream_playback_token_inner(
                     channel_login,
                     platform,
                     player_type,
-                    use_android_client,
+                    anon_cid,
                     None,
+                    with_random_device_id,
                 )
                 .await
             {
@@ -1691,14 +1782,15 @@ impl TwitchClient {
         channel_login: &str,
         platform: &str,
         player_type: &str,
-        use_android_client: bool,
+        client_id: &str,
         auth_token: Option<&str>,
+        with_random_device_id: bool,
     ) -> Result<PlaybackToken> {
         let login = channel_login.trim().to_lowercase();
-        let client_id = if use_android_client {
-            &self.android_client_id
+        let random_device_id = if with_random_device_id {
+            Some(Uuid::new_v4().simple().to_string())
         } else {
-            &self.web_client_id
+            None
         };
 
         // 1. Primary path: exact XtraPlus persistedQuery (`PlaybackAccessToken`)
@@ -1720,12 +1812,14 @@ impl TwitchClient {
             }
         });
 
-        // Exact XtraPlus TwitchApiHelper parity: NO random `X-Device-Id` on PlaybackAccessToken!
         let mut req = self
             .stream_http
             .post(GQL_URL)
             .header("Client-Id", client_id)
             .json(&persisted_body);
+        if let Some(ref did) = random_device_id {
+            req = req.header("X-Device-Id", did);
+        }
         if let Some(t) = auth_token.filter(|s| !s.is_empty()) {
             req = req.header(header::AUTHORIZATION, format!("OAuth {t}"));
         }
@@ -1771,6 +1865,9 @@ impl TwitchClient {
             .post(GQL_URL)
             .header("Client-Id", client_id)
             .json(&fallback_body);
+        if let Some(ref did) = random_device_id {
+            req2 = req2.header("X-Device-Id", did);
+        }
         if let Some(t) = auth_token.filter(|s| !s.is_empty()) {
             req2 = req2.header(header::AUTHORIZATION, format!("OAuth {t}"));
         }
@@ -2071,6 +2168,65 @@ impl TwitchClient {
             .as_str()
             .or_else(|| v["animatedPreviewURL"].as_str())
             .map(String::from))
+    }
+
+    /// Fetches a page of synchronized VOD / Live DVR replay chat comments via Twitch's
+    /// official `VideoCommentsByOffsetOrCursor` persisted query (matching XtraPlus Android 1.4.19).
+    pub async fn fetch_vod_comments(
+        &self,
+        video_id: &str,
+        offset_secs: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<VodCommentsPage> {
+        let clean_id = video_id.trim().trim_start_matches(['v', 'V']);
+        if clean_id.is_empty() {
+            return Err(anyhow!("Empty video_id"));
+        }
+        let mut vars = serde_json::Map::new();
+        vars.insert("videoID".to_string(), json!(clean_id));
+        if let Some(cur) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            vars.insert("cursor".to_string(), json!(cur));
+        } else {
+            vars.insert("contentOffsetSeconds".to_string(), json!(offset_secs.unwrap_or(0)));
+        }
+        let body = json!({
+            "operationName": "VideoCommentsByOffsetOrCursor",
+            "variables": Value::Object(vars),
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a"
+                }
+            }
+        });
+        // Use OkHttp-style `stream_http` (exact XtraPlus Android UA + Client-ID): Twitch's WAF enforces
+        // browser `Client-Integrity` whenever a desktop Chrome User-Agent calls `VideoCommentsByOffsetOrCursor`,
+        // whereas Android OkHttp UA succeeds directly without integrity challenges.
+        let resp = self
+            .stream_http
+            .post(GQL_URL)
+            .header("Client-ID", &self.android_client_id)
+            .json(&body)
+            .send()
+            .await
+            .context("Twitch GQL VOD comments request failed")?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Twitch GQL VOD comments HTTP {}: {}",
+                status,
+                &text[..text.len().min(200)]
+            ));
+        }
+        let data: Value = serde_json::from_str(&text).context("Invalid Twitch VOD comments JSON")?;
+        if let Some(errs) = data["errors"].as_array() {
+            if !errs.is_empty() && data["data"]["video"]["comments"].is_null() {
+                let msg = errs[0]["message"].as_str().unwrap_or("Twitch GQL error");
+                return Err(anyhow!("VideoCommentsByOffsetOrCursor: {msg}"));
+            }
+        }
+        Ok(parse_vod_comments_page(&data))
     }
 
     pub async fn fetch_channel_about(&self, login: &str) -> Result<ChannelAboutInfo> {
@@ -5536,6 +5692,159 @@ fn parse_hms_timestamp(s: &str) -> u64 {
     total + num
 }
 
+fn parse_vod_hex_rgb(hex: Option<&str>, fallback_seed: &str) -> [u8; 3] {
+    if let Some(raw) = hex {
+        let s = raw.trim().trim_start_matches('#');
+        if s.len() == 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&s[0..2], 16),
+                u8::from_str_radix(&s[2..4], 16),
+                u8::from_str_radix(&s[4..6], 16),
+            ) {
+                return [r, g, b];
+            }
+        }
+    }
+    const PALETTE: [[u8; 3]; 12] = [
+        [255, 117, 117],
+        [130, 170, 255],
+        [105, 219, 124],
+        [255, 184, 108],
+        [191, 148, 255],
+        [255, 121, 198],
+        [80, 250, 123],
+        [139, 233, 253],
+        [241, 250, 140],
+        [255, 158, 100],
+        [187, 154, 247],
+        [122, 162, 247],
+    ];
+    let hash: usize = fallback_seed
+        .bytes()
+        .fold(5381usize, |acc, b| acc.wrapping_mul(33).wrapping_add(b as usize));
+    PALETTE[hash % PALETTE.len()]
+}
+
+pub fn parse_vod_comments_page(data: &Value) -> VodCommentsPage {
+    let comments_obj = &data["data"]["video"]["comments"];
+    let has_next_page = comments_obj["pageInfo"]["hasNextPage"].as_bool();
+    let mut next_cursor: Option<String> = None;
+    let mut comments = Vec::new();
+
+    if let Some(edges) = comments_obj["edges"].as_array() {
+        for edge in edges {
+            if let Some(c) = edge["cursor"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                next_cursor = Some(c.to_string());
+            }
+            let node = &edge["node"];
+            if node.is_null() {
+                continue;
+            }
+            let id = node["id"].as_str().unwrap_or("").to_string();
+            let offset_secs = node["contentOffsetSeconds"]
+                .as_f64()
+                .or_else(|| node["contentOffsetSeconds"].as_i64().map(|v| v as f64))
+                .unwrap_or(0.0);
+            let offset_ms = (offset_secs * 1000.0).round().max(0.0) as i64;
+            let timestamp_ms = node["createdAt"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+
+            let commenter = &node["commenter"];
+            let sender_id = commenter["id"].as_str().unwrap_or("").to_string();
+            let sender_login = commenter["login"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("deleted")
+                .to_lowercase();
+            let sender_display = commenter["displayName"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sender_login)
+                .to_string();
+
+            let msg = &node["message"];
+            let mut text = String::new();
+            let mut twitch_emotes = Vec::new();
+            let mut char_pos = 0usize;
+            if let Some(frags) = msg["fragments"].as_array() {
+                for f in frags {
+                    let ft = f["text"].as_str().unwrap_or("");
+                    let flen = ft.chars().count();
+                    if flen > 0 {
+                        if let Some(eid) = f["emote"]["emoteID"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            twitch_emotes.push(VodCommentEmote {
+                                id: eid.to_string(),
+                                start: char_pos,
+                                end: char_pos + flen - 1,
+                            });
+                        }
+                        text.push_str(ft);
+                        char_pos += flen;
+                    }
+                }
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+
+            let mut badges = Vec::new();
+            let mut badge_pairs = Vec::new();
+            let mut is_broadcaster = false;
+            let mut is_mod = false;
+            let mut is_vip = false;
+            if let Some(ub) = msg["userBadges"].as_array() {
+                for b in ub {
+                    let sid = b["setID"].as_str().unwrap_or("").trim();
+                    let ver = b["version"].as_str().unwrap_or("").trim();
+                    if sid.is_empty() {
+                        continue;
+                    }
+                    if sid == "broadcaster" {
+                        is_broadcaster = true;
+                    } else if sid == "moderator" || sid == "lead_moderator" {
+                        is_mod = true;
+                    } else if sid == "vip" {
+                        is_vip = true;
+                    }
+                    badges.push(sid.to_string());
+                    badge_pairs.push((sid.to_string(), ver.to_string()));
+                }
+            }
+
+            let raw_rgb = parse_vod_hex_rgb(msg["userColor"].as_str(), &sender_login);
+            comments.push(VodChatComment {
+                id,
+                offset_ms,
+                timestamp_ms,
+                sender_id,
+                sender_login,
+                sender_display,
+                color_rgb: raw_rgb,
+                raw_color_rgb: raw_rgb,
+                badges,
+                badge_pairs,
+                text,
+                twitch_emotes,
+                is_mod,
+                is_vip,
+                is_broadcaster,
+            });
+        }
+    }
+
+    VodCommentsPage {
+        comments,
+        next_cursor,
+        has_next_page,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5580,5 +5889,56 @@ mod tests {
         assert!(format_points_error_code("SUB_ONLY_MODE_NOT_ENABLED").contains("mode Abonnés"));
         assert!(format_points_error_code("EMOTE_ALREADY_UNLOCKED").contains("déjà débloquée"));
         assert!(format_points_error_code("failed integrity check").contains("Code TV"));
+    }
+
+    #[test]
+    fn parses_vod_comments_page_with_unicode_emote_offsets_and_nullable_has_next() {
+        let sample = json!({
+            "data": {
+                "video": {
+                    "comments": {
+                        "pageInfo": { "hasNextPage": null },
+                        "edges": [
+                            {
+                                "cursor": "CUR_1",
+                                "node": {
+                                    "id": "m1",
+                                    "contentOffsetSeconds": 125,
+                                    "createdAt": "2026-12-10T10:02:05.000Z",
+                                    "commenter": { "id": "42", "login": "Alice", "displayName": "Alice" },
+                                    "message": {
+                                        "userColor": "#DAA520",
+                                        "userBadges": [
+                                            { "setID": "", "version": "" },
+                                            { "setID": "moderator", "version": "1" }
+                                        ],
+                                        "fragments": [
+                                            { "text": "héhé ", "emote": null },
+                                            { "text": "Kappa", "emote": { "emoteID": "25" } }
+                                        ]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let page = parse_vod_comments_page(&sample);
+        assert_eq!(page.has_next_page, None);
+        assert_eq!(page.next_cursor.as_deref(), Some("CUR_1"));
+        assert_eq!(page.comments.len(), 1);
+        let c = &page.comments[0];
+        assert_eq!(c.id, "m1");
+        assert_eq!(c.offset_ms, 125_000);
+        assert_eq!(c.sender_login, "alice");
+        assert_eq!(c.color_rgb, [0xDA, 0xA5, 0x20]);
+        assert!(c.is_mod);
+        assert_eq!(c.badge_pairs, vec![("moderator".to_string(), "1".to_string())]);
+        assert_eq!(c.text, "héhé Kappa");
+        assert_eq!(c.twitch_emotes.len(), 1);
+        assert_eq!(c.twitch_emotes[0].id, "25");
+        assert_eq!(c.twitch_emotes[0].start, 5);
+        assert_eq!(c.twitch_emotes[0].end, 9);
     }
 }

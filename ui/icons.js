@@ -4,8 +4,8 @@ function svg(body, size = 16, sw = 1.9) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision" aria-hidden="true">${body}</svg>`;
 }
 
-function svgFill(body, size = 20) {
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="currentColor" shape-rendering="geometricPrecision" aria-hidden="true">${body}</svg>`;
+function svgFill(body, size = 20, vb = '0 0 24 24') {
+  return `<svg width="${size}" height="${size}" viewBox="${vb}" fill="currentColor" shape-rendering="geometricPrecision" aria-hidden="true">${body}</svg>`;
 }
 
 export const Icons = {
@@ -86,8 +86,8 @@ export const Icons = {
   terminal: (s = 16) => svg('<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>', s),
   copy: (s = 14) => svg('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', s),
   flag: (s = 14) => svg('<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>', s),
-  bits: (s = 15) => svgFill('<path d="M10 2L3.5 11.2 10 18l6.5-6.8L10 2zm0 2.9l3.9 5.5L10 14.5 6.1 10.4 10 4.9z"/>', s),
-  channelPoints: (s = 15) => svgFill('<path d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm0 2.2a5.8 5.8 0 1 1 0 11.6A5.8 5.8 0 0 1 10 4.2zm0 2.3L7 10l3 3.5 3-3.5-3-3.5z"/>', s),
+  bits: (s = 15) => svgFill('<path d="M10 2L3.5 11.2 10 18l6.5-6.8L10 2zm0 2.9l3.9 5.5L10 14.5 6.1 10.4 10 4.9z"/>', s, '0 0 20 20'),
+  channelPoints: (s = 15) => svgFill('<path d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm0 2.2a5.8 5.8 0 1 1 0 11.6A5.8 5.8 0 0 1 10 4.2zm0 2.3L7 10l3 3.5 3-3.5-3-3.5z"/>', s, '0 0 20 20'),
   gift: (s = 14) => svg('<polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/>', s),
   chevronRight: (s = 15) => svg('<polyline points="9 18 15 12 9 6"/>', s),
   chevronLeft: (s = 15) => svg('<polyline points="15 18 9 12 15 6"/>', s),
@@ -95,8 +95,8 @@ export const Icons = {
   chevronUp: (s = 18, sw = 1.9) => svg('<polyline points="18 15 12 9 6 15"/>', s, sw),
   thumbtack: (s = 13) => svg('<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>', s),
   poll: (s = 14) => svg('<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>', s),
-  alertTriangle: (s = 15) => svgFill('<path fill-rule="evenodd" d="M8.69 2.66a1.5 1.5 0 0 1 2.62 0l6.47 11.72A1.5 1.5 0 0 1 16.47 16.6H3.53a1.5 1.5 0 0 1-1.31-2.22L8.69 2.66zM9.2 7v4.2h1.6V7H9.2zm0 5.5v1.6h1.6v-1.6H9.2z" clip-rule="evenodd"/>', s),
-  infoCircleFill: (s = 15) => svgFill('<path fill-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm-.85 4.1a.85.85 0 1 1 1.7 0 .85.85 0 0 1-1.7 0zM9.2 8.7h1.6v5.2H9.2V8.7z" clip-rule="evenodd"/>', s),
+  alertTriangle: (s = 15) => svgFill('<path fill-rule="evenodd" d="M8.69 2.66a1.5 1.5 0 0 1 2.62 0l6.47 11.72A1.5 1.5 0 0 1 16.47 16.6H3.53a1.5 1.5 0 0 1-1.31-2.22L8.69 2.66zM9.2 7v4.2h1.6V7H9.2zm0 5.5v1.6h1.6v-1.6H9.2z" clip-rule="evenodd"/>', s, '0 0 20 20'),
+  infoCircleFill: (s = 15) => svgFill('<path fill-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm-.85 4.1a.85.85 0 1 1 1.7 0 .85.85 0 0 1-1.7 0zM9.2 8.7h1.6v5.2H9.2V8.7z" clip-rule="evenodd"/>', s, '0 0 20 20'),
   star: (s = 14) => svg('<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>', s),
   starFilled: (s = 13) => svgFill('<path d="M12 2.4c.42 0 .8.24.98.62l2.37 4.8 5.3.77c.42.06.77.36.9.76.13.4.02.84-.28 1.13l-3.83 3.74.9 5.27c.07.42-.1.84-.44 1.09-.35.25-.8.28-1.18.08L12 18.17l-4.72 2.49c-.38.2-.83.17-1.18-.08-.34-.25-.51-.67-.44-1.09l.9-5.27-3.83-3.74a1.09 1.09 0 0 1-.28-1.13c.13-.4.48-.7.9-.76l5.3-.77 2.37-4.8c.18-.38.56-.62.98-.62z"/>', s),
   // Real monochrome brand vector icons for Channel About social links

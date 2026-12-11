@@ -180,6 +180,12 @@ pub struct AdblockLiveStatus {
     pub current_quality: String,
     pub active_proxy_name: Option<String>,
     pub session_ads_blocked: u32,
+    #[serde(default)]
+    pub prefetch_segments: u8,
+    #[serde(default)]
+    pub twitch_clock_offset_ms: i64,
+    #[serde(default)]
+    pub twitch_clock_calibrated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

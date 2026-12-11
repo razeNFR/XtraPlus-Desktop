@@ -1,7 +1,8 @@
 use crate::m3u8::{
-    disable_delta_skipping, filter_master_portrait_and_variants, format_iso_ms,
-    parse_ad_pod_metadata, parse_media_playlist, HlsSegment, MasterVariant, ParsedMediaPlaylist,
-    PlaylistVerdict, SegmentClass,
+    classic_swap_playlist_has_ad, disable_delta_skipping, filter_master_portrait_and_variants,
+    format_iso_ms, lookup_stabilized_sn_url, parse_ad_pod_metadata, parse_media_playlist,
+    promote_clean_twitch_prefetches, stabilize_media_sequence_urls, HlsSegment, MasterVariant,
+    ParsedMediaPlaylist, PlaylistVerdict, SegmentClass,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -15,6 +16,8 @@ const MAX_WINDOW_SIZE: usize = 24;
 const MAX_INGEST_PER_PASS: usize = 3;
 const MAX_EVICT_PER_PASS: usize = 3;
 const SEEN_IDENTITY_LIMIT: usize = 600;
+const PREROLL_WAIT_MS: u64 = 3_000;
+const MIDROLL_WAIT_MS: u64 = 2_200;
 const SHADOW_REFRESH_IDLE_MS: u64 = 4_000;
 const SHADOW_REFRESH_HOT_MS: u64 = 1_000;
 const SHADOW_STALE_ON_AD_MS: u64 = 800;
@@ -23,32 +26,94 @@ const SHADOW_HOT_WINDOW_MS: u64 = 90_000;
 const SHADOW_MAX_AGE_MS: u64 = 15_000;
 const SHADOW_MASTER_MAX_AGE_MS: u64 = 480_000;
 const SHADOW_REQUEST_TIMEOUT_MS: u64 = 4_000;
+const QUALITY_ALIGN_COOLDOWN_MS: u64 = 15_000;
 const CLEAN_STREAK_TO_RETURN: u8 = 3;
 const MAX_HOLD_PASSES: u8 = 3;
 
-/// Exact XtraPlus `TvShadowAdblock.SHADOW_PLAYER_TYPES` parity:
-/// Tier 1 HD anonymous shadow sources (NO "popout" which shares midroll pods with site/popout!).
-const SHADOW_HD_CANDIDATES: &[(&str, &str, bool)] = &[
+/// Exact XtraPlus Android `TvShadowAdblock.SHADOW_PLAYER_TYPES` (`TvShadowAdblock.kt:68-74`):
+/// Tested STRICTLY sequentially 1-by-1 (no parallel burst!), stopping on the first `CLEAN` source.
+pub const SHADOW_PLAYER_TYPES: &[(&str, &str, bool)] = &[
     ("web", "frontpage", false),
     ("web", "embed", false),
     ("web", "thunderdome", false),
-    ("android", "frontpage", true),
-];
-
-/// Tier 2 fallback (raced in parallel only if all Tier 1 HD sources hit ads):
-const SHADOW_FALLBACK_CANDIDATES: &[(&str, &str, bool)] = &[
     ("android", "autoplay", true),
     ("web", "picture-by-picture", false),
 ];
 
-/// Classic Swap fallback candidates (used ONLY if `android/autoplay` ever fails!)
-pub const SWAP_BACKUP_FALLBACK_TYPES: &[(&str, &str, bool)] = &[
-    ("web", "picture-by-picture", false),
-    ("web", "embed", false),
-    ("web", "thunderdome", false),
-    ("web", "frontpage", false),
-    ("web", "popout", false),
+/// Exact XtraPlus Android exponential warm backoff (`TvShadowAdblock.kt:1810-1813`):
+/// 1 failure -> 10s, 2 -> 20s, 3 -> 40s, 4+ -> 60s.
+pub fn shadow_warm_backoff_ms(consecutive_failures: u32) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(3);
+    (10_000u64 << shift).min(60_000)
+}
+
+/// Exact XtraPlus Android Classic Swap candidate specification (`PlayerRepository.DEFAULT_VIDEO_SWAP`
+/// + `ExoPlayerService.ADBLOCK_PLAYER_TYPES`), tested STRICTLY sequentially 1-by-1 with a fresh random
+/// `X-Device-Id` and `supported_codecs=av1,h265,h264`!
+#[derive(Debug, Clone, Copy)]
+pub struct SwapBackupCandidate {
+    pub platform: &'static str,
+    pub player_type: &'static str,
+    pub use_android: bool,
+    pub client_id_override: Option<&'static str>,
+    pub cid_tag: &'static str,
+}
+
+pub const SWAP_BACKUP_CANDIDATES: &[SwapBackupCandidate] = &[
+    // 1. Primary Android mobile autoplay (`kd1unb...` + fresh random X-Device-Id -> +12h isolated token!)
+    SwapBackupCandidate {
+        platform: "android",
+        player_type: "autoplay",
+        use_android: true,
+        client_id_override: None,
+        cid_tag: "kd1unb",
+    },
+    // 2. Android TV autoplay (`ue6666...` + fresh random X-Device-Id — exact Android migrated GQL_CLIENT_ID2!)
+    SwapBackupCandidate {
+        platform: "android",
+        player_type: "autoplay",
+        use_android: true,
+        client_id_override: Some(xtra_twitch::DEVICE_AUTH_CLIENT_ID),
+        cid_tag: "ue6666",
+    },
+    // 3..6. Exact XtraPlus Android sequential fallback order (`ExoPlayerService.ADBLOCK_PLAYER_TYPES`):
+    SwapBackupCandidate {
+        platform: "web",
+        player_type: "picture-by-picture",
+        use_android: false,
+        client_id_override: None,
+        cid_tag: "kimne",
+    },
+    SwapBackupCandidate {
+        platform: "web",
+        player_type: "embed",
+        use_android: false,
+        client_id_override: None,
+        cid_tag: "kimne",
+    },
+    SwapBackupCandidate {
+        platform: "web",
+        player_type: "thunderdome",
+        use_android: false,
+        client_id_override: None,
+        cid_tag: "kimne",
+    },
+    SwapBackupCandidate {
+        platform: "web",
+        player_type: "popout",
+        use_android: false,
+        client_id_override: None,
+        cid_tag: "kimne",
+    },
 ];
+
+pub struct ResolvedSwapBackup {
+    pub master_url: String,
+    pub filtered_master: String,
+    pub best_variant: MasterVariant,
+    pub source_label: String,
+    pub candidate_idx: usize,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContinuityFloor {
@@ -90,9 +155,6 @@ pub struct ContinuityWindow {
     pub splice_count: u32,
     pub last_served_start_ms: Option<i64>,
     pub last_served_end_ms: Option<i64>,
-    /// Strictly monotonic high-water mark across the entire session: NEVER cleared on source switch
-    /// so ContinuityWindow can NEVER jump backwards in time (zero infinite rollback!).
-    pub max_served_pdt_ms: Option<i64>,
     last_variant_url: Option<String>,
     pub last_clean_snapshot: Option<ParsedMediaPlaylist>,
 }
@@ -116,7 +178,6 @@ impl ContinuityWindow {
             splice_count: 0,
             last_served_start_ms: None,
             last_served_end_ms: None,
-            max_served_pdt_ms: None,
             last_variant_url: None,
             last_clean_snapshot: None,
         }
@@ -139,7 +200,6 @@ impl ContinuityWindow {
         self.splice_count = 0;
         self.last_served_start_ms = None;
         self.last_served_end_ms = None;
-        self.max_served_pdt_ms = None;
         self.last_variant_url = None;
         self.last_clean_snapshot = None;
     }
@@ -275,7 +335,6 @@ impl ContinuityWindow {
             .map(|prev| prev != source_id)
             .unwrap_or(false);
         let prev_last_end_ms = self.last_served_end_ms;
-        let monotonic_floor_ms = self.max_served_pdt_ms.or(prev_last_end_ms);
 
         // URI-anchored alignment when switching sources: Twitch primary & shadow share identical
         // `/v1/segment/<id>` origin paths even across different edge servers and drifted PDT clocks!
@@ -311,9 +370,9 @@ impl ContinuityWindow {
                     continue;
                 }
                 if !first_pass {
-                    if let (Some(floor_ms), Some(seg_pdt)) = (monotonic_floor_ms, seg.pdt_ms) {
+                    if let (Some(floor_ms), Some(seg_pdt)) = (prev_last_end_ms, seg.pdt_ms) {
                         let seg_dur_ms = ((seg.duration_sec * 1000.0).round() as i64).max(1000);
-                        let tol_ms = ((seg_dur_ms as f64 * 0.40).round() as i64).max(400);
+                        let tol_ms = ((seg_dur_ms as f64 * 0.45).round() as i64).max(450);
                         if seg_pdt < floor_ms - tol_ms {
                             rejected_by_pdt.push(seg);
                             rejected_count += 1;
@@ -324,11 +383,12 @@ impl ContinuityWindow {
                 fresh.push(seg);
             }
 
-            // Anti-stall guard: ONLY if switching sources and every segment was rejected by > 4s clock skew,
-            // take the newest 2 live-edge segments so playback never freezes (never old segments from the start!).
+            // Anti-stall guard: exact Android `TvShadowAdblock.kt:936-946`:
+            // if switching sources and every segment was rejected by > 4s clock skew,
+            // re-anchor at the new source's newest 2 live-edge segments instead of stalling!
             if !first_pass && source_changed && fresh.is_empty() && !rejected_by_pdt.is_empty() {
                 if let (Some(floor_ms), Some(newest_pdt)) =
-                    (monotonic_floor_ms, rejected_by_pdt.last().and_then(|s| s.pdt_ms))
+                    (prev_last_end_ms, rejected_by_pdt.last().and_then(|s| s.pdt_ms))
                 {
                     if newest_pdt < floor_ms - 4_000 {
                         let candidates: Vec<&HlsSegment> = rejected_by_pdt
@@ -384,15 +444,15 @@ impl ContinuityWindow {
                 self.mark_seen(seg);
             }
             fresh[skip..].to_vec()
-        } else if source_changed && !uri_anchored_to_window_tail && fresh.len() > MAX_INGEST_PER_PASS {
-            // CRITICAL anti-rollback fix: when switching onto a non-URI-anchored source with many segments,
-            // take the NEWEST live-edge segments (NEVER the oldest 3 from 25 seconds ago!) and mark skipped ones seen!
-            let skip = fresh.len() - MAX_INGEST_PER_PASS;
-            for &seg in &fresh {
-                self.mark_seen(seg);
-            }
-            fresh[skip..].to_vec()
         } else {
+            if source_changed {
+                // Exact Android `TvShadowAdblock.kt:975-981`:
+                // Reset old server's PDT clock cache on source switch while keeping `seen_uri_set` intact
+                // so a drifted shadow PDT clock never falsely drops primary's next segment 2s later!
+                self.seen_pdt_ms.clear();
+                self.seen_set.clear();
+                self.seen_order.clear();
+            }
             let take_n = fresh.len().min(MAX_INGEST_PER_PASS);
             let slice = fresh[..take_n].to_vec();
             for &seg in &slice {
@@ -448,9 +508,6 @@ impl ContinuityWindow {
                 let end = p + seg_dur_ms;
                 self.last_served_start_ms = Some(p);
                 self.last_served_end_ms = Some(end);
-                self.max_served_pdt_ms = Some(
-                    self.max_served_pdt_ms.map_or(end, |prev| prev.max(end)),
-                );
             }
         }
 
@@ -494,7 +551,6 @@ impl ContinuityWindow {
         let mut out = String::with_capacity(2048);
         let mut has_extm3u = false;
         let mut has_version = false;
-        let mut has_target_dur = false;
 
         for line in primary_headers {
             let t = line.trim();
@@ -504,10 +560,8 @@ impl ContinuityWindow {
             if t.starts_with("#EXT-X-VERSION:") {
                 has_version = true;
             }
-            if t.starts_with("#EXT-X-TARGETDURATION:") {
-                has_target_dur = true;
-            }
-            if t.starts_with("#EXT-X-MEDIA-SEQUENCE:")
+            if t.starts_with("#EXT-X-TARGETDURATION:")
+                || t.starts_with("#EXT-X-MEDIA-SEQUENCE:")
                 || t.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:")
             {
                 continue;
@@ -521,16 +575,16 @@ impl ContinuityWindow {
         if !has_version {
             out.push_str("#EXT-X-VERSION:3\n");
         }
-        if !has_target_dur {
-            let max_dur = self
-                .window
-                .iter()
-                .map(|s| s.duration_sec.ceil() as u32)
-                .max()
-                .unwrap_or(6)
-                .max(2);
-            out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
-        }
+        // Always emit true max segment duration (2s on live Twitch segments instead of Twitch's inflated 6s!)
+        // so hls.js refreshes every 2s and keeps liveSyncPosition at 2s/3s instead of clamping to 6s!
+        let max_dur = self
+            .window
+            .iter()
+            .map(|s| s.duration_sec.round() as u32)
+            .max()
+            .unwrap_or(2)
+            .max(2);
+        out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
         out.push_str(&format!(
             "#EXT-X-MEDIA-SEQUENCE:{}\n",
             self.media_sequence.unwrap_or(0)
@@ -690,10 +744,65 @@ fn map_line_key(map_line: Option<&str>) -> Option<String> {
     Some(format!("{}|{tail}", segment_uri_key(uri)))
 }
 
-/// For `hls.js` (which ignores `#EXT-X-TWITCH-PREFETCH` on passthrough), NEVER fabricate prefetch
-/// segments that weren't in `hls.js`'s sequence table — return only the real finalized segments!
-fn build_clean_snapshot_seed_segments(snap: &ParsedMediaPlaylist) -> Vec<HlsSegment> {
-    snap.segments.clone()
+/// Exact port of XtraPlus Android `TvShadowAdblock.buildCleanSnapshotSeedSegments`:
+/// when `include_prefetch` is true (low-latency mode with promoted `#EXT-X-TWITCH-PREFETCH`),
+/// appends clean 2.0s prefetch segments to the snapshot seed so transitioning into `ContinuityWindow`
+/// preserves strictly monotonic sequence numbers (zero regression, zero freeze).
+fn build_clean_snapshot_seed_segments(
+    snap: &ParsedMediaPlaylist,
+    include_prefetch: bool,
+) -> Vec<HlsSegment> {
+    if !include_prefetch
+        || snap.prefetch_lines.is_empty()
+        || snap.prefetch_ad_count > 0
+        || snap.segments.is_empty()
+    {
+        return snap.segments.clone();
+    }
+    let mut out = Vec::with_capacity(snap.segments.len() + snap.prefetch_lines.len());
+    out.extend(snap.segments.iter().cloned());
+    let Some(last_seg) = snap.segments.last() else {
+        return out;
+    };
+    // Promote up to 2 clean prefetches on both TS and CMAF multi-moof fMP4 (matching promote_clean_twitch_prefetches)
+    let max_prefetch = 2usize;
+    let mut next_pdt_ms = last_seg
+        .pdt_ms
+        .map(|p| p + (last_seg.duration_sec * 1000.0).round().max(1.0) as i64);
+    for pref_line in snap.prefetch_lines.iter().take(max_prefetch) {
+        let pref_uri = pref_line
+            .trim()
+            .strip_prefix("#EXT-X-TWITCH-PREFETCH:")
+            .unwrap_or("")
+            .trim();
+        if pref_uri.is_empty() {
+            continue;
+        }
+        let lower = pref_uri.to_ascii_lowercase();
+        if lower.contains("/stitched/")
+            || lower.contains("amazon-adsystem")
+            || lower.contains("/ad/")
+            || lower.contains("/ads/")
+            || lower.contains("adsegment")
+        {
+            break;
+        }
+        let pdt_ms = next_pdt_ms;
+        out.push(HlsSegment {
+            uri: pref_uri.to_string(),
+            duration_sec: 2.0,
+            title: "live".to_string(),
+            pdt_iso: pdt_ms.map(format_iso_ms).filter(|s| !s.is_empty()),
+            pdt_ms,
+            map_line: snap.active_map_line.clone().or_else(|| last_seg.map_line.clone()),
+            key_line: last_seg.key_line.clone(),
+            byte_range_line: None,
+            has_discontinuity: false,
+            class: SegmentClass::Content,
+        });
+        next_pdt_ms = pdt_ms.map(|p| p + 2_000);
+    }
+    out
 }
 
 /// Exact port of `TvShadowAdblock.pickShadowVariant`.
@@ -783,7 +892,10 @@ pub struct ChannelShadowState {
     pub bg_stop_requested: bool,
     pub bg_generation: u64,
     pub warm_in_flight: bool,
+    pub consecutive_warm_failures: u32,
     pub warm_backoff_until: Option<Instant>,
+    pub last_quality_align_at: Option<Instant>,
+    pub checked_first_playlist: bool,
     pub continuity_floor: ContinuityFloor,
     pub swap_backup_locked: bool,
 
@@ -803,6 +915,7 @@ pub struct ChannelShadowState {
     pub ad_roll_type: String,
     pub shadow_source_label: String,
     pub shadow_quality_label: String,
+    pub prefetch_segments: u8,
 }
 
 impl ChannelShadowState {
@@ -825,7 +938,10 @@ impl ChannelShadowState {
             bg_stop_requested: false,
             bg_generation: 0,
             warm_in_flight: false,
+            consecutive_warm_failures: 0,
             warm_backoff_until: None,
+            last_quality_align_at: None,
+            checked_first_playlist: false,
             continuity_floor: ContinuityFloor::default(),
             swap_backup_locked: false,
             ad_times_cache: HashMap::new(),
@@ -843,6 +959,7 @@ impl ChannelShadowState {
             ad_roll_type: String::new(),
             shadow_source_label: String::new(),
             shadow_quality_label: String::new(),
+            prefetch_segments: 0,
         }
     }
 
@@ -954,23 +1071,23 @@ impl ChannelShadowState {
 
     /// Mode `AdblockMode::Swap` (Exact XtraPlus Android Classic Swap observer):
     /// NEVER mutates `#mainVideo`'s playlist so `#mainVideo` stays locked at 1080p60/1440p60/4K!
-    /// Simply detects ad start/end accurately and flags `swap_needs_backup = true` for the frontend backup player.
+    /// Uses exact Android `ExoPlayerService.isAdSegmentMeta` (all 19 KNOWN_AD_BRANDS + open/bounded
+    /// DATERANGEs + prefetch segments) and single-shot `checked_first_playlist` (`ExoPlayerService.kt:2845`)
+    /// so pre-roll ads exit immediately when live resumes instead of waiting 12-20s!
     pub fn process_swap_observer(
         &mut self,
         primary_url: &str,
         primary_text: &str,
         quality_label: &str,
+        low_latency: bool,
     ) -> String {
         self.last_primary_access_at = Instant::now();
         let parsed = parse_media_playlist(primary_url, primary_text);
-        let is_initial = !self.window.has_seen_content;
-        let has_ad = if is_initial {
-            parsed.verdict == PlaylistVerdict::FullAd
-                || parsed.verdict == PlaylistVerdict::PartialAd
-                || parsed.has_prefetch_ad()
-        } else {
-            parsed.has_active_ad_at_live_edge
-        };
+        let is_initial = !self.checked_first_playlist;
+        if parsed.verdict != PlaylistVerdict::Empty {
+            self.checked_first_playlist = true;
+        }
+        let has_ad = classic_swap_playlist_has_ad(primary_url, primary_text, is_initial);
         if !has_ad && parsed.verdict != PlaylistVerdict::Empty {
             self.window.has_seen_content = true;
         }
@@ -981,18 +1098,21 @@ impl ChannelShadowState {
                 self.in_ad_break = true;
                 self.ad_started_at = Some(Instant::now());
                 self.ad_times_cache.clear();
+                self.shadow_quality_label.clear();
                 self.ads_blocked_count = self.ads_blocked_count.saturating_add(1);
+                let trigger = describe_ad_trigger(primary_text, &parsed, is_initial);
                 xtra_core::diag::info(
                     "SWAP",
                     format!(
-                        "[{}] Pub #{} détectée (verdict={:?}, initial={is_initial}, qual={quality_label}) -> signal backup ON",
-                        self.channel, self.ads_blocked_count, parsed.verdict
+                        "[{}] Pub #{} détectée ({trigger} · qual={quality_label}) -> signal backup ON",
+                        self.channel, self.ads_blocked_count
                     ),
                 );
                 tracing::info!(
-                    "[{}] Swap: ad break #{} detected, signaling backup player",
+                    "[{}] Swap: ad break #{} detected ({}), signaling backup player",
                     self.channel,
-                    self.ads_blocked_count
+                    self.ads_blocked_count,
+                    trigger
                 );
             }
             self.swap_needs_backup = true;
@@ -1002,13 +1122,24 @@ impl ChannelShadowState {
                 self.window.note_clean_primary(true);
                 // Keep backup up for 2 clean refreshes to guarantee zero ad tail flash
                 if self.window.consecutive_clean_primary < 2 {
-                    self.swap_needs_backup = true;
-                    self.update_ad_pod_telemetry(primary_text, &parsed, false);
-                } else {
                     xtra_core::diag::info(
                         "SWAP",
                         format!(
-                            "[{}] Fin de pub confirmée (2 refreshes propres) -> retour sur #mainVideo ({quality_label})",
+                            "[{}] Fin de pub en cours ({}/2 refreshes propres · verdict={:?})",
+                            self.channel, self.window.consecutive_clean_primary, parsed.verdict
+                        ),
+                    );
+                    self.swap_needs_backup = true;
+                    self.update_ad_pod_telemetry(primary_text, &parsed, false);
+                } else {
+                    let dur_s = self
+                        .ad_started_at
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0);
+                    xtra_core::diag::info(
+                        "SWAP",
+                        format!(
+                            "[{}] Fin de pub confirmée (2/2 propres · durée={dur_s}s) -> retour sur #mainVideo ({quality_label})",
                             self.channel
                         ),
                     );
@@ -1021,7 +1152,15 @@ impl ChannelShadowState {
             }
         }
 
-        disable_delta_skipping(primary_text)
+        let cleaned = disable_delta_skipping(primary_text);
+        if low_latency && !has_ad && !self.in_ad_break && !parsed.has_prefetch_ad() {
+            let (promoted, count) = promote_clean_twitch_prefetches(primary_url, &cleaned, &parsed);
+            self.prefetch_segments = count.min(u8::MAX as usize) as u8;
+            stabilize_media_sequence_urls(primary_url, &promoted)
+        } else {
+            self.prefetch_segments = 0;
+            stabilize_media_sequence_urls(primary_url, &cleaned)
+        }
     }
 }
 
@@ -1123,6 +1262,7 @@ pub fn spawn_shadow_prewarm_and_refresh(
                                 t_bg.elapsed().as_millis()
                             ),
                         );
+                        st.consecutive_warm_failures = 0;
                         st.warm_backoff_until = None;
                         st.shadow_master_variants = warmed.master_variants;
                         st.shadow_master_fetched_at = Some(Instant::now());
@@ -1136,9 +1276,13 @@ pub fn spawn_shadow_prewarm_and_refresh(
                             st.shadow_fetched_at = Some(Instant::now());
                         }
                     } else {
-                        st.warm_backoff_until = Some(Instant::now() + Duration::from_secs(4));
+                        st.consecutive_warm_failures =
+                            st.consecutive_warm_failures.saturating_add(1);
+                        let wait_ms = shadow_warm_backoff_ms(st.consecutive_warm_failures);
+                        st.warm_backoff_until =
+                            Some(Instant::now() + Duration::from_millis(wait_ms));
                         drop(st);
-                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         continue;
                     }
                 }
@@ -1189,76 +1333,98 @@ struct WarmedShadow {
     parsed: ParsedMediaPlaylist,
 }
 
-/// Parallel Tier-1 HD (1080p60) race (~300ms) -> Tier-2 fallback race,
-/// using XtraPlus's exact OkHttp client, persistedQuery, and Usher v2 params!
+/// Summarizes why a playlist was flagged as containing ads (preroll/midroll, ad segment count,
+/// detected brand/title, stitched DATERANGE presence, prefetch ad count) for clear diagnostic logs.
+fn describe_ad_trigger(raw_text: &str, parsed: &ParsedMediaPlaylist, is_initial: bool) -> String {
+    let roll = if is_initial { "preroll" } else { "midroll" };
+    let total_segs = parsed.segments.len();
+    let ad_segs = parsed
+        .segments
+        .iter()
+        .filter(|s| s.class == SegmentClass::Ad)
+        .count();
+    let mut reason_parts: Vec<String> = Vec::new();
+    reason_parts.push(format!("type={roll}"));
+    reason_parts.push(format!("verdict={:?}", parsed.verdict));
+    reason_parts.push(format!("ad_segs={ad_segs}/{total_segs}"));
+    if parsed.prefetch_ad_count > 0 {
+        reason_parts.push(format!("prefetch_ad={}", parsed.prefetch_ad_count));
+    }
+    if let Some(first_ad) = parsed.segments.iter().find(|s| s.class == SegmentClass::Ad) {
+        let t = first_ad.title.trim();
+        if !t.is_empty() && !t.eq_ignore_ascii_case("live") {
+            let short: String = t.chars().take(28).collect();
+            reason_parts.push(format!("tag={short}"));
+        } else if first_ad.uri.to_ascii_lowercase().contains("/stitched/") {
+            reason_parts.push("src=stitched".to_string());
+        }
+    }
+    if raw_text.to_ascii_lowercase().contains("twitch-stitched-ad") {
+        reason_parts.push("daterange=stitched-ad".to_string());
+    }
+    reason_parts.join(" · ")
+}
+
+/// Exact XtraPlus Android `TvShadowAdblock.warmShadowNow` (`TvShadowAdblock.kt:1837-1928`):
+/// Tests `SHADOW_PLAYER_TYPES` STRICTLY SEQUENTIALLY 1-by-1 (no parallel burst!), stopping on the
+/// first strictly `CLEAN` source (`verdict == Clean && !has_prefetch_ad()`), with fresh random `X-Device-Id`.
 async fn warm_shadow_candidate(
     twitch: &TwitchClient,
     channel: &str,
     target_meta: Option<&MasterVariant>,
     target_height: u32,
 ) -> Option<WarmedShadow> {
-    if let Some(hd) =
-        race_shadow_tier(twitch, channel, target_meta, target_height, SHADOW_HD_CANDIDATES).await
-    {
-        return Some(hd);
-    }
-    race_shadow_tier(
-        twitch,
-        channel,
-        target_meta,
-        target_height,
-        SHADOW_FALLBACK_CANDIDATES,
-    )
-    .await
-}
-
-async fn race_shadow_tier(
-    twitch: &TwitchClient,
-    channel: &str,
-    target_meta: Option<&MasterVariant>,
-    target_height: u32,
-    candidates: &[(&str, &str, bool)],
-) -> Option<WarmedShadow> {
-    let mut futs = Vec::with_capacity(candidates.len());
-    for &(platform, player_type, use_android) in candidates {
-        let client = twitch.clone();
-        let ch = channel.to_string();
-        let t_meta = target_meta.cloned();
-        futs.push(async move {
+    for &(platform, player_type, use_android) in SHADOW_PLAYER_TYPES {
+        let t_cand = Instant::now();
+        let attempt: Result<Result<WarmedShadow, String>, _> =
             tokio::time::timeout(Duration::from_millis(SHADOW_REQUEST_TIMEOUT_MS), async {
-                let tok = client
-                    .fetch_stream_playback_token(&ch, platform, player_type, use_android, false)
+                let tok = twitch
+                    .fetch_stream_playback_token_ex(
+                        channel,
+                        platform,
+                        player_type,
+                        use_android,
+                        false,
+                        None,
+                        true,
+                    )
                     .await
-                    .ok()?;
-                let master_url =
-                    TwitchClient::build_usher_live_url(&ch, &tok, "avc1", platform).ok()?;
-                let m_resp = client.stream_http().get(&master_url).send().await.ok()?;
+                    .map_err(|e| format!("token_err({e})"))?;
+                let master_url = TwitchClient::build_usher_live_url(channel, &tok, "avc1", platform)
+                    .map_err(|e| format!("usher_url_err({e})"))?;
+                let m_resp = twitch
+                    .stream_http()
+                    .get(&master_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("master_net({e})"))?;
                 if !m_resp.status().is_success() {
-                    return None;
+                    return Err(format!("master_http={}", m_resp.status().as_u16()));
                 }
-                let m_text = m_resp.text().await.ok()?;
+                let m_text = m_resp.text().await.map_err(|e| format!("master_read({e})"))?;
                 let (_, variants) = filter_master_portrait_and_variants(&master_url, &m_text);
                 if variants.is_empty() {
-                    return None;
+                    return Err("no_variants".to_string());
                 }
-                let chosen = pick_shadow_variant(&variants, t_meta.as_ref(), target_height)
-                    .or_else(|| pick_shadow_variant(&variants, None, target_height))?;
-                let v_resp = client.stream_http().get(&chosen.url).send().await.ok()?;
+                let chosen = pick_shadow_variant(&variants, target_meta, target_height)
+                    .or_else(|| pick_shadow_variant(&variants, None, target_height))
+                    .ok_or_else(|| "no_matching_variant".to_string())?;
+                let v_resp = twitch
+                    .stream_http()
+                    .get(&chosen.url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("variant_net({e})"))?;
                 if !v_resp.status().is_success() {
-                    return None;
+                    return Err(format!("variant_http={}", v_resp.status().as_u16()));
                 }
-                let v_text = v_resp.text().await.ok()?;
-                let mut parsed = parse_media_playlist(&chosen.url, &v_text);
-                if parsed.verdict == PlaylistVerdict::PartialAd && !parsed.has_active_ad_at_live_edge {
-                    let tail = parsed.clean_tail_only();
-                    if tail.verdict == PlaylistVerdict::Clean && !tail.segments.is_empty() {
-                        parsed = tail;
-                    }
-                }
+                let v_text = v_resp.text().await.map_err(|e| format!("variant_read({e})"))?;
+                let parsed = parse_media_playlist(&chosen.url, &v_text);
+                // Strict Android `TvShadowAdblock.kt:1899` parity: accept ONLY 100% CLEAN shadow playlists!
                 if parsed.verdict == PlaylistVerdict::Clean && !parsed.has_prefetch_ad() {
                     tracing::info!(
-                        "[{}] Shadow warmed: {}/{} {} ({}x{}@{:.0}fps, codec={})",
-                        ch,
+                        "[{}] Shadow warmed (seq): {}/{} {} ({}x{}@{:.0}fps, codec={})",
+                        channel,
                         platform,
                         player_type,
                         chosen.label(),
@@ -1267,27 +1433,45 @@ async fn race_shadow_tier(
                         chosen.frame_rate,
                         chosen.video_codec_family()
                     );
-                    Some(WarmedShadow {
+                    Ok(WarmedShadow {
                         player_type: format!("{platform}/{player_type}"),
                         master_variants: variants,
                         chosen,
                         parsed,
                     })
                 } else {
-                    None
+                    Err(format!(
+                        "rejeté({:?} · pref_ad={} · {})",
+                        parsed.verdict,
+                        parsed.prefetch_ad_count,
+                        chosen.label()
+                    ))
                 }
             })
-            .await
-            .ok()
-            .flatten()
-        });
-    }
+            .await;
 
-    let results = futures_util::future::join_all(futs).await;
-    results
-        .into_iter()
-        .flatten()
-        .max_by_key(|w| (w.chosen.height as u64, w.chosen.bandwidth))
+        match attempt {
+            Ok(Ok(warmed)) => return Some(warmed),
+            Ok(Err(reason)) => {
+                xtra_core::diag::warn(
+                    "ADBLOCK",
+                    format!(
+                        "[{channel}] Swap+ candidat {platform}/{player_type} échec ({}ms): {reason}",
+                        t_cand.elapsed().as_millis()
+                    ),
+                );
+            }
+            Err(_) => {
+                xtra_core::diag::warn(
+                    "ADBLOCK",
+                    format!(
+                        "[{channel}] Swap+ candidat {platform}/{player_type} timeout ({SHADOW_REQUEST_TIMEOUT_MS}ms)",
+                    ),
+                );
+            }
+        }
+    }
+    None
 }
 
 async fn fetch_clean_shadow_variant(
@@ -1305,13 +1489,8 @@ async fn fetch_clean_shadow_variant(
         return None;
     }
     let text = resp.text().await.ok()?;
-    let mut parsed = parse_media_playlist(variant_url, &text);
-    if parsed.verdict == PlaylistVerdict::PartialAd && !parsed.has_active_ad_at_live_edge {
-        let tail = parsed.clean_tail_only();
-        if tail.verdict == PlaylistVerdict::Clean && !tail.segments.is_empty() {
-            parsed = tail;
-        }
-    }
+    let parsed = parse_media_playlist(variant_url, &text);
+    // Strict Android `TvShadowAdblock.kt:1827, 1979` parity: accept ONLY 100% CLEAN playlists!
     if parsed.verdict == PlaylistVerdict::Clean && !parsed.has_prefetch_ad() {
         Some(parsed)
     } else {
@@ -1319,108 +1498,226 @@ async fn fetch_clean_shadow_variant(
     }
 }
 
-/// Exact XtraPlus Android Classic Swap backup resolver:
-/// ALWAYS tries `android/autoplay` (360p — zero midroll ads, ~150ms startup!) FIRST,
-/// and only falls back to other anonymous candidates if `autoplay` ever fails!
+/// Exact XtraPlus Android Classic Swap backup resolver (`ExoPlayerService.kt:3197-3315` + `3565-3602`):
+/// Tests candidates STRICTLY SEQUENTIALLY 1-by-1 starting at `start_idx` (no 5-way burst!),
+/// injecting a fresh random `X-Device-Id` (`PlayerRepository.kt:132`) and `supported_codecs=av1,h265,h264`
+/// (`ExoPlayerService.kt:3209`), returning on the very first clean candidate (`android/autoplay` first!).
 pub async fn resolve_clean_swap_backup_master(
     twitch: &TwitchClient,
     channel: &str,
-) -> Option<(String, String, String)> {
-    // 1. Primary Classic Swap source (exact XtraPlus Android): `android/autoplay` (360p, ad-free!)
-    if let Some(primary) = probe_single_swap_backup(twitch, channel, "android", "autoplay", true).await {
-        return Some(primary);
+    start_idx: usize,
+) -> Option<ResolvedSwapBackup> {
+    if start_idx >= SWAP_BACKUP_CANDIDATES.len() {
+        return None;
     }
-
-    // 2. Fallback race only if `autoplay` wasn't available
-    let mut futs = Vec::new();
-    for &(platform, player_type, use_android) in SWAP_BACKUP_FALLBACK_TYPES {
-        let client = twitch.clone();
-        let ch = channel.to_string();
-        futs.push(async move {
-            probe_single_swap_backup(&client, &ch, platform, player_type, use_android).await
-        });
+    for (idx, cand) in SWAP_BACKUP_CANDIDATES.iter().enumerate().skip(start_idx) {
+        if let Some((master_url, filtered_master, best_variant, source_label)) =
+            probe_single_swap_backup(twitch, channel, cand).await
+        {
+            return Some(ResolvedSwapBackup {
+                master_url,
+                filtered_master,
+                best_variant,
+                source_label,
+                candidate_idx: idx,
+            });
+        }
     }
-    futures_util::future::join_all(futs)
-        .await
-        .into_iter()
-        .flatten()
-        .next()
+    None
 }
 
 async fn probe_single_swap_backup(
     client: &TwitchClient,
     channel: &str,
-    platform: &str,
-    player_type: &str,
-    use_android: bool,
-) -> Option<(String, String, String)> {
-    // Exact XtraPlus ExoPlayerService.kt parity: try anonymous token first (cleanest backup),
-    // and if Twitch rejects anonymous access (restricted/geo/sub-gated), retry with account token.
-    for include_auth in [false, true] {
-        let Ok(tok) = client
-            .fetch_stream_playback_token(channel, platform, player_type, use_android, include_auth)
+    cand: &SwapBackupCandidate,
+) -> Option<(String, String, MasterVariant, String)> {
+    // Exact XtraPlus ExoPlayerService.kt:3221-3226 parity:
+    // 1. Strictly anonymous first with a fresh random `X-Device-Id` (`PlayerRepository.kt:132`)
+    // 2. Retry authenticated ONLY if anonymous GQL/Usher request failed (NEVER on ad!)
+    // Deduplicate authenticated android/autoplay: `kd1unb` stays anonymous-only while `ue6666` owns code_token auth.
+    let auth_modes: &[bool] = if cand.use_android && cand.client_id_override.is_none() {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &include_auth in auth_modes {
+        let t_try = Instant::now();
+        let tok = match client
+            .fetch_stream_playback_token_ex(
+                channel,
+                cand.platform,
+                cand.player_type,
+                cand.use_android,
+                include_auth,
+                cand.client_id_override,
+                true, // fresh random X-Device-Id (exact PlayerRepository.kt:132 parity!)
+            )
             .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                xtra_core::diag::warn(
+                    "SWAP",
+                    format!(
+                        "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) échec token: {e}",
+                        cand.platform,
+                        cand.player_type,
+                        cand.cid_tag,
+                        t_try.elapsed().as_millis()
+                    ),
+                );
+                continue;
+            }
+        };
+        let has_dev_id = !tok.value.contains("\"device_id\":null");
+        // Exact XtraPlus ExoPlayerService.kt:3209 parity: `supported_codecs=av1,h265,h264`
+        let Ok(master_url) =
+            TwitchClient::build_usher_live_url(channel, &tok, "av1,h265,h264", cand.platform)
         else {
             continue;
         };
-        let Ok(master_url) = TwitchClient::build_usher_live_url(channel, &tok, "avc1", platform) else {
-            continue;
-        };
-        let Ok(m_resp) = client
+        let m_resp = match client
             .stream_http()
             .get(&master_url)
             .timeout(Duration::from_secs(3))
             .send()
             .await
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                xtra_core::diag::warn(
+                    "SWAP",
+                    format!(
+                        "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) échec Usher: {e}",
+                        cand.platform,
+                        cand.player_type,
+                        cand.cid_tag,
+                        t_try.elapsed().as_millis()
+                    ),
+                );
+                continue;
+            }
         };
         if !m_resp.status().is_success() {
+            xtra_core::diag::warn(
+                "SWAP",
+                format!(
+                    "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) rejeté: Usher HTTP {}",
+                    cand.platform,
+                    cand.player_type,
+                    cand.cid_tag,
+                    t_try.elapsed().as_millis(),
+                    m_resp.status().as_u16()
+                ),
+            );
             continue;
         }
         let Ok(m_text) = m_resp.text().await else {
             continue;
         };
         let (filtered, variants) = filter_master_portrait_and_variants(&master_url, &m_text);
+        // Exact Android `ExoPlayerService.kt:3300-3314` variant priority:
+        // highest resolution -> highest frame rate -> highest bitrate (video-only).
         let Some(best) = variants
             .iter()
             .filter(|v| v.height > 0)
-            .max_by_key(|v| (v.height as u64, v.bandwidth))
+            .max_by(|a, b| {
+                a.height
+                    .cmp(&b.height)
+                    .then_with(|| {
+                        ((a.frame_rate * 10.0).round() as u32)
+                            .cmp(&((b.frame_rate * 10.0).round() as u32))
+                    })
+                    .then_with(|| a.bandwidth.cmp(&b.bandwidth))
+            })
+            .cloned()
         else {
+            xtra_core::diag::warn(
+                "SWAP",
+                format!(
+                    "[{channel}] Candidat {}/{} (cid={} · auth={include_auth} · {}ms) rejeté: aucune piste vidéo",
+                    cand.platform,
+                    cand.player_type,
+                    cand.cid_tag,
+                    t_try.elapsed().as_millis()
+                ),
+            );
             continue;
         };
-        let Ok(v_resp) = client
+        let v_resp = match client
             .stream_http()
             .get(&best.url)
             .timeout(Duration::from_secs(3))
             .send()
             .await
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                xtra_core::diag::warn(
+                    "SWAP",
+                    format!(
+                        "[{channel}] Candidat {}/{} (cid={} · {} · {}ms) échec playlist: {e}",
+                        cand.platform,
+                        cand.player_type,
+                        cand.cid_tag,
+                        best.label(),
+                        t_try.elapsed().as_millis()
+                    ),
+                );
+                continue;
+            }
         };
         if !v_resp.status().is_success() {
+            xtra_core::diag::warn(
+                "SWAP",
+                format!(
+                    "[{channel}] Candidat {}/{} (cid={} · {} · {}ms) rejeté: playlist HTTP {}",
+                    cand.platform,
+                    cand.player_type,
+                    cand.cid_tag,
+                    best.label(),
+                    t_try.elapsed().as_millis(),
+                    v_resp.status().as_u16()
+                ),
+            );
             continue;
         }
         let Ok(v_text) = v_resp.text().await else {
             continue;
         };
-        let parsed = parse_media_playlist(&best.url, &v_text);
-        if parsed.has_active_ad_at_live_edge || parsed.verdict == PlaylistVerdict::FullAd {
+        // Exact XtraPlus ExoPlayerService.kt:3099 (`checkFirstSecondaryPlaylist`):
+        // check ALL segments (including prefetch) using exact `isAdSegmentMeta` rules!
+        if classic_swap_playlist_has_ad(&best.url, &v_text, true) {
+            let parsed_b = parse_media_playlist(&best.url, &v_text);
+            let trigger_b = describe_ad_trigger(&v_text, &parsed_b, true);
             xtra_core::diag::warn(
                 "SWAP",
                 format!(
-                    "[{channel}] Candidat {platform}/{player_type} (auth={include_auth} · {}) rejeté: verdict={:?}",
+                    "[{channel}] Candidat {}/{} (cid={} · devId={} · auth={include_auth} · {} · {}ms) rejeté: pub ({trigger_b})",
+                    cand.platform,
+                    cand.player_type,
+                    cand.cid_tag,
+                    if has_dev_id { "ok" } else { "null" },
                     best.label(),
-                    parsed.verdict
+                    t_try.elapsed().as_millis(),
                 ),
             );
             return None;
         }
-        return Some((
-            master_url,
-            filtered,
-            format!("{player_type} · {}", best.label()),
-        ));
+        xtra_core::diag::info(
+            "SWAP",
+            format!(
+                "[{channel}] Candidat {}/{} OK (cid={} · devId={} · auth={include_auth} · codecs=av1,h265,h264 · {} · {}ms)",
+                cand.platform,
+                cand.player_type,
+                cand.cid_tag,
+                if has_dev_id { "ok" } else { "null" },
+                best.label(),
+                t_try.elapsed().as_millis(),
+            ),
+        );
+        let source_label = format!("{} · {}", cand.player_type, best.label());
+        return Some((master_url, filtered, best, source_label));
     }
     None
 }
@@ -1433,20 +1730,85 @@ pub async fn process_swap_plus_playlist(
     primary_raw_text: &str,
     primary_meta: Option<&MasterVariant>,
     quality_label: &str,
+    low_latency: bool,
 ) -> String {
     let parsed = parse_media_playlist(variant_url, primary_raw_text);
 
-    // Step 1: check whether we need a fast shadow refresh or on-demand warm (WITHOUT holding lock across HTTP!)
-    let (need_fast_refresh_url, need_warm, is_initial, has_ad, target_meta, target_height, channel) = {
+    // Step 1: check whether we need a fast shadow refresh, quality alignment, or on-demand warm (WITHOUT holding lock across HTTP!)
+    let (
+        need_fast_refresh_url,
+        need_warm,
+        is_initial,
+        has_ad,
+        has_seen_content,
+        target_meta,
+        target_height,
+        channel,
+        align_candidate,
+    ) = {
         let mut st = session.lock().await;
         st.last_primary_access_at = Instant::now();
+
+        // Exact XtraPlus Android `TvShadowAdblock.maybeAlignShadowVariant` (`TvShadowAdblock.kt:1991-2040`):
+        // When user switches resolution/FPS (e.g. 1080p60 -> 720p60) or codec family mismatches,
+        // proactively realign `shadow_variant_url` from cached `shadow_master_variants`!
+        let mut align_candidate: Option<MasterVariant> = None;
         if let Some(m) = primary_meta {
+            let prev_meta = st.primary_variant_meta.clone();
+            st.primary_variant_meta = Some(m.clone());
             if m.height > 0 {
                 st.target_height = m.height;
             }
-            st.primary_variant_meta = Some(m.clone());
+            let primary_fam = m.video_codec_family();
+            let shadow_fam = st
+                .shadow_variant_meta
+                .as_ref()
+                .map(|s| s.video_codec_family())
+                .unwrap_or("");
+            let codec_mismatch =
+                !primary_fam.is_empty() && !shadow_fam.is_empty() && primary_fam != shadow_fam;
+            let res_changed = match prev_meta.as_ref() {
+                None => false,
+                Some(prev) => {
+                    (m.height as i64 - prev.height as i64).abs() > 100
+                        || (m.frame_rate - prev.frame_rate).abs() >= 10.0
+                }
+            };
+            let cooldown_ok = st
+                .last_quality_align_at
+                .map(|t| t.elapsed().as_millis() >= QUALITY_ALIGN_COOLDOWN_MS as u128)
+                .unwrap_or(true);
+            if (codec_mismatch || res_changed)
+                && (codec_mismatch || !(st.in_ad_break && st.is_shadow_fresh()))
+                && (codec_mismatch || cooldown_ok)
+            {
+                st.last_quality_align_at = Some(Instant::now());
+                let master_fresh = st
+                    .shadow_master_fetched_at
+                    .map(|t| t.elapsed().as_millis() < SHADOW_MASTER_MAX_AGE_MS as u128)
+                    .unwrap_or(false);
+                if master_fresh && !st.shadow_master_variants.is_empty() {
+                    if let Some(cand) =
+                        pick_shadow_variant(&st.shadow_master_variants, Some(m), m.height)
+                    {
+                        if st.shadow_variant_url.as_deref() != Some(cand.url.as_str()) {
+                            align_candidate = Some(cand);
+                        }
+                    } else {
+                        st.invalidate_shadow();
+                    }
+                } else if codec_mismatch {
+                    st.invalidate_shadow();
+                }
+            }
         }
-        let is_initial = !st.window.has_seen_content;
+
+        // Exact Android `TvShadowAdblock.kt:2390` single-shot initial playlist check:
+        // only scan the entire playlist on the very first playlist fetch so pre-roll fallback never hangs 12-20s!
+        let is_initial = !st.checked_first_playlist && !st.window.has_seen_content;
+        if parsed.verdict != PlaylistVerdict::Empty {
+            st.checked_first_playlist = true;
+        }
         let has_ad = if is_initial {
             parsed.verdict == PlaylistVerdict::FullAd
                 || parsed.verdict == PlaylistVerdict::PartialAd
@@ -1473,7 +1835,7 @@ pub async fn process_swap_plus_playlist(
             }
             let last_content_end_ms = st.window.last_served_end_ms.or_else(|| {
                 st.window.last_clean_snapshot.as_ref().and_then(|snap| {
-                    let seed = build_clean_snapshot_seed_segments(snap);
+                    let seed = build_clean_snapshot_seed_segments(snap, low_latency);
                     seed.last().and_then(|last| {
                         last.pdt_ms
                             .map(|p| p + (last.duration_sec * 1000.0).round() as i64)
@@ -1508,11 +1870,36 @@ pub async fn process_swap_plus_playlist(
             need_warm,
             is_initial,
             has_ad,
+            st.window.has_seen_content,
             st.primary_variant_meta.clone(),
             st.target_height,
             st.channel.clone(),
+            align_candidate,
         )
     };
+
+    // Async background shadow quality realignment (exact Android `maybeAlignShadowVariant` parity)
+    if let Some(cand) = align_candidate {
+        let sess_bg = session.clone();
+        let tw_bg = twitch.clone();
+        let ch_bg = channel.clone();
+        tokio::spawn(async move {
+            if let Some(sp) = fetch_clean_shadow_variant(&tw_bg, &cand.url).await {
+                let mut st = sess_bg.lock().await;
+                if !st.in_ad_break {
+                    xtra_core::diag::info(
+                        "ADBLOCK",
+                        format!("[{ch_bg}] Swap+ ombre réalignée sur {}", cand.label()),
+                    );
+                    st.shadow_quality_label = cand.label();
+                    st.shadow_variant_url = Some(cand.url.clone());
+                    st.shadow_variant_meta = Some(cand);
+                    st.shadow_parsed = Some(sp);
+                    st.shadow_fetched_at = Some(Instant::now());
+                }
+            }
+        });
+    }
 
     // Fast single-GET shadow refresh outside lock
     let mut refreshed_ok = false;
@@ -1528,60 +1915,76 @@ pub async fn process_swap_plus_playlist(
         }
     }
 
-    // If shadow wasn't warm yet or just failed refresh during an active ad, warm immediately
-    // (respecting warm_in_flight & 4s backoff so we NEVER spam 60+ GQL requests during a channel-wide midroll!)
+    // Exact Android `TvShadowAdblock.kt:2424-2431` bounded wait budget:
+    // Spawn sequential warm in background and wait AT MOST `PREROLL_WAIT_MS` (3.0s) or `MIDROLL_WAIT_MS` (2.2s)
+    // so an hls.js media playlist poll is NEVER blocked for 8+ seconds!
     if (need_warm || (need_fast_refresh_url.is_some() && !refreshed_ok)) && has_ad {
         let allow_warm = {
             let mut st = session.lock().await;
-            let backoff_ok = st
-                .warm_backoff_until
-                .map(|t| Instant::now() >= t)
-                .unwrap_or(true);
-            if !st.warm_in_flight && backoff_ok && !st.swap_backup_locked {
+            if !st.warm_in_flight && !st.swap_backup_locked {
                 st.warm_in_flight = true;
+                st.warm_backoff_until = None; // `force = true` on active ad, exact Android parity
                 true
             } else {
                 false
             }
         };
         if allow_warm {
-            let t_warm = Instant::now();
-            if let Some(warmed) =
-                warm_shadow_candidate(twitch, &channel, target_meta.as_ref(), target_height).await
-            {
-                xtra_core::diag::info(
-                    "ADBLOCK",
-                    format!(
-                        "[{channel}] Swap+ shadow préchauffé: {} · {} ({}ms)",
-                        warmed.player_type,
-                        warmed.chosen.label(),
-                        t_warm.elapsed().as_millis()
-                    ),
-                );
-                let mut st = session.lock().await;
+            let sess_w = session.clone();
+            let tw_w = twitch.clone();
+            let ch_w = channel.clone();
+            let tm_w = target_meta.clone();
+            let th_w = target_height;
+            let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let t_warm = Instant::now();
+                let res = warm_shadow_candidate(&tw_w, &ch_w, tm_w.as_ref(), th_w).await;
+                let mut st = sess_w.lock().await;
                 st.warm_in_flight = false;
-                st.warm_backoff_until = None;
-                st.shadow_master_variants = warmed.master_variants;
-                st.shadow_master_fetched_at = Some(Instant::now());
-                st.shadow_source_label = short_player_type(&warmed.player_type);
-                st.shadow_quality_label = warmed.chosen.label();
-                st.shadow_variant_url = Some(warmed.chosen.url.clone());
-                st.shadow_variant_meta = Some(warmed.chosen);
-                st.shadow_player_type = Some(warmed.player_type);
-                st.shadow_parsed = Some(warmed.parsed);
-                st.shadow_fetched_at = Some(Instant::now());
+                if let Some(warmed) = res {
+                    xtra_core::diag::info(
+                        "ADBLOCK",
+                        format!(
+                            "[{ch_w}] Swap+ shadow préchauffé (seq): {} · {} ({}ms)",
+                            warmed.player_type,
+                            warmed.chosen.label(),
+                            t_warm.elapsed().as_millis()
+                        ),
+                    );
+                    st.consecutive_warm_failures = 0;
+                    st.warm_backoff_until = None;
+                    st.shadow_master_variants = warmed.master_variants;
+                    st.shadow_master_fetched_at = Some(Instant::now());
+                    st.shadow_source_label = short_player_type(&warmed.player_type);
+                    st.shadow_quality_label = warmed.chosen.label();
+                    st.shadow_variant_url = Some(warmed.chosen.url.clone());
+                    st.shadow_variant_meta = Some(warmed.chosen);
+                    st.shadow_player_type = Some(warmed.player_type);
+                    st.shadow_parsed = Some(warmed.parsed);
+                    st.shadow_fetched_at = Some(Instant::now());
+                } else {
+                    st.consecutive_warm_failures =
+                        st.consecutive_warm_failures.saturating_add(1);
+                    let wait_ms = shadow_warm_backoff_ms(st.consecutive_warm_failures);
+                    st.warm_backoff_until =
+                        Some(Instant::now() + Duration::from_millis(wait_ms));
+                    xtra_core::diag::warn(
+                        "ADBLOCK",
+                        format!(
+                            "[{ch_w}] Swap+ aucun shadow propre trouvé pendant la pub ({}ms · backoff {}s)",
+                            t_warm.elapsed().as_millis(),
+                            wait_ms / 1000
+                        ),
+                    );
+                }
+                let _ = tx_done.send(());
+            });
+            let budget_ms = if !has_seen_content {
+                PREROLL_WAIT_MS
             } else {
-                xtra_core::diag::warn(
-                    "ADBLOCK",
-                    format!(
-                        "[{channel}] Swap+ aucun shadow propre trouvé pendant la pub ({}ms · prochain essai dans 4s)",
-                        t_warm.elapsed().as_millis()
-                    ),
-                );
-                let mut st = session.lock().await;
-                st.warm_in_flight = false;
-                st.warm_backoff_until = Some(Instant::now() + Duration::from_secs(4));
-            }
+                MIDROLL_WAIT_MS
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(budget_ms), rx_done).await;
         }
     }
 
@@ -1687,6 +2090,7 @@ pub async fn process_swap_plus_playlist(
             st.window.note_clean_primary(false);
             st.in_ad_break = true;
             st.swap_needs_backup = true;
+            st.prefetch_segments = 0;
             st.update_ad_pod_telemetry(primary_raw_text, &parsed, is_initial);
             return disable_delta_skipping(primary_raw_text);
         } else {
@@ -1694,6 +2098,7 @@ pub async fn process_swap_plus_playlist(
             if st.window.consecutive_clean_primary < 2 {
                 st.in_ad_break = true;
                 st.swap_needs_backup = true;
+                st.prefetch_segments = 0;
                 st.update_ad_pod_telemetry(primary_raw_text, &parsed, false);
                 return disable_delta_skipping(primary_raw_text);
             } else {
@@ -1714,17 +2119,30 @@ pub async fn process_swap_plus_playlist(
                 }
                 st.clear_ad_telemetry();
                 st.shadow_quality_label = quality_label.to_string();
-                return disable_delta_skipping(primary_raw_text);
+                let cleaned = disable_delta_skipping(primary_raw_text);
+                if low_latency && !parsed.has_prefetch_ad() {
+                    let (promoted, count) =
+                        promote_clean_twitch_prefetches(variant_url, &cleaned, &parsed);
+                    st.prefetch_segments = count.min(u8::MAX as usize) as u8;
+                    st.update_floor(
+                        parsed.media_sequence,
+                        (parsed.segments.len() + count) as u64,
+                        parsed.discontinuity_sequence,
+                        disc_in_pl,
+                    );
+                    return stabilize_media_sequence_urls(variant_url, &promoted);
+                }
+                st.prefetch_segments = 0;
+                return stabilize_media_sequence_urls(variant_url, &cleaned);
             }
         }
     }
 
-    // Pure passthrough before any splice has ever occurred (zero overhead, full LL-HLS / prefetch intact!)
+    // Pure passthrough before any splice has ever occurred (zero overhead, full Twitch Prefetch intact!)
     if primary_clean_at_live_edge && st.window.splice_count == 0 && !on_shadow && st.window.is_empty()
     {
         st.window.note_hold_pass(false);
         let disc_in_pl = parsed.segments.iter().filter(|s| s.has_discontinuity).count() as u64;
-        st.update_floor(parsed.media_sequence, parsed.segments.len() as u64, parsed.discontinuity_sequence, disc_in_pl);
         let clean_snap = if parsed.verdict == PlaylistVerdict::Clean {
             parsed.clone()
         } else {
@@ -1735,13 +2153,38 @@ pub async fn process_swap_plus_playlist(
         }
         st.clear_ad_telemetry();
         st.shadow_quality_label = quality_label.to_string();
-        return disable_delta_skipping(primary_raw_text);
+        let cleaned = disable_delta_skipping(primary_raw_text);
+        if low_latency && !parsed.has_prefetch_ad() {
+            let (promoted, count) = promote_clean_twitch_prefetches(variant_url, &cleaned, &parsed);
+            st.prefetch_segments = count.min(u8::MAX as usize) as u8;
+            st.update_floor(
+                parsed.media_sequence,
+                (parsed.segments.len() + count) as u64,
+                parsed.discontinuity_sequence,
+                disc_in_pl,
+            );
+            return stabilize_media_sequence_urls(variant_url, &promoted);
+        }
+        st.prefetch_segments = 0;
+        st.update_floor(
+            parsed.media_sequence,
+            parsed.segments.len() as u64,
+            parsed.discontinuity_sequence,
+            disc_in_pl,
+        );
+        return stabilize_media_sequence_urls(variant_url, &cleaned);
     }
 
     // First mid-roll after clean passthrough: seed ContinuityWindow from lastCleanSnapshot + clean prefetch!
     if has_ad && st.window.is_empty() {
         if let Some(snap) = st.window.last_clean_snapshot.clone() {
-            let seed = build_clean_snapshot_seed_segments(&snap);
+            let mut seed = build_clean_snapshot_seed_segments(&snap, low_latency);
+            for (i, seg) in seed.iter_mut().enumerate() {
+                let sn = snap.media_sequence.saturating_add(i as u64);
+                if let Some(stable_uri) = lookup_stabilized_sn_url(variant_url, sn) {
+                    seg.uri = stable_uri;
+                }
+            }
             st.window.ingest(
                 "primary",
                 &seed,
@@ -1878,6 +2321,10 @@ pub async fn process_swap_plus_playlist(
         } else {
             parsed.clean_tail_only()
         };
+        // Exact XtraPlus Android TvShadowAdblock parity: once ContinuityWindow is active
+        // (after the first ad splice), work strictly with finalized 2s segments and NEVER
+        // re-promote raw Twitch prefetches so unlabeled mid-roll prefetches can never leak!
+        st.prefetch_segments = 0;
         st.window.ingest(
             "primary",
             &tail.segments,
@@ -1897,6 +2344,9 @@ pub async fn process_swap_plus_playlist(
         source_used,
         "shadow" | "shadow-cooldown" | "shadow-fallback" | "hold"
     ) || (has_ad && source_used != "fallback");
+    if source_used != "primary" {
+        st.prefetch_segments = 0;
+    }
 
     if ad_badge_active {
         if !st.in_ad_break {
@@ -1904,15 +2354,15 @@ pub async fn process_swap_plus_playlist(
             st.ad_started_at = Some(Instant::now());
             st.ad_times_cache.clear();
             st.ads_blocked_count = st.ads_blocked_count.saturating_add(1);
+            let trigger = describe_ad_trigger(primary_raw_text, &parsed, is_initial);
             xtra_core::diag::info(
                 "ADBLOCK",
                 format!(
-                    "[{}] Swap+ pub #{} interceptée · mode={source_used} · shadow={} ({}) · verdict={:?}",
+                    "[{}] Swap+ pub #{} interceptée · mode={source_used} · shadow={} ({}) · {trigger}",
                     st.channel,
                     st.ads_blocked_count,
                     st.shadow_source_label,
                     st.shadow_quality_label,
-                    parsed.verdict
                 ),
             );
         }
@@ -1925,11 +2375,12 @@ pub async fn process_swap_plus_playlist(
             st.ad_started_at = Some(Instant::now());
             st.ad_times_cache.clear();
             st.ads_blocked_count = st.ads_blocked_count.saturating_add(1);
+            let trigger = describe_ad_trigger(primary_raw_text, &parsed, is_initial);
             xtra_core::diag::warn(
                 "ADBLOCK",
                 format!(
-                    "[{}] Swap+ fallback vers Swap backup (shadow non prêt sur verdict={:?})",
-                    st.channel, parsed.verdict
+                    "[{}] Swap+ fallback vers Swap backup (shadow non prêt · {trigger})",
+                    st.channel
                 ),
             );
         }
@@ -1938,11 +2389,12 @@ pub async fn process_swap_plus_playlist(
         st.update_ad_pod_telemetry(primary_raw_text, &parsed, is_initial);
     } else {
         if st.in_ad_break {
+            let dur_s = st.ad_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
             xtra_core::diag::info(
                 "ADBLOCK",
                 format!(
-                    "[{}] Swap+ retour propre sur flux principal ({quality_label})",
-                    st.channel
+                    "[{}] Swap+ retour propre sur flux principal ({quality_label} · durée={dur_s}s · splices={})",
+                    st.channel, st.window.splice_count
                 ),
             );
         }
@@ -2043,5 +2495,182 @@ mod tests {
         assert!(!rendered.contains("#EXT-X-DISCONTINUITY\n"));
         assert!(rendered.contains("SEG_7.ts"));
         assert!(rendered.contains("SEG_8.ts"));
+    }
+
+    #[test]
+    fn clean_snapshot_seed_includes_clean_prefetches_for_continuous_splice() {
+        let raw = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:500\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:00.000Z\n\
+#EXTINF:2.000,live\n\
+https://edge-a.hls.ttvnw.net/v1/segment/SEG_500.ts\n\
+#EXTINF:2.000,live\n\
+https://edge-a.hls.ttvnw.net/v1/segment/SEG_501.ts\n\
+#EXT-X-TWITCH-PREFETCH:https://edge-a.hls.ttvnw.net/v1/segment/SEG_502.ts\n\
+#EXT-X-TWITCH-PREFETCH:https://edge-a.hls.ttvnw.net/v1/segment/SEG_503.ts\n";
+        let snap = parse_media_playlist("https://edge-a.hls.ttvnw.net/1080p60.m3u8", raw);
+        let seeded_ll = build_clean_snapshot_seed_segments(&snap, true);
+        assert_eq!(seeded_ll.len(), 4);
+        assert!(seeded_ll[2].uri.ends_with("SEG_502.ts"));
+        assert!(seeded_ll[3].uri.ends_with("SEG_503.ts"));
+        assert_eq!(seeded_ll[2].pdt_ms, Some(seeded_ll[1].pdt_ms.unwrap() + 2000));
+        assert_eq!(seeded_ll[3].pdt_ms, Some(seeded_ll[2].pdt_ms.unwrap() + 2000));
+
+        let seeded_norm = build_clean_snapshot_seed_segments(&snap, false);
+        assert_eq!(seeded_norm.len(), 2);
+
+        // CMAF fMP4 (1440p60 HEVC/AV1) also seeds up to 2 clean prefetches in low-latency mode (matching hls.js >= 1.7.5)
+        let raw_fmp4 = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:500\n\
+#EXT-X-MAP:URI=\"https://edge-a.hls.ttvnw.net/v1/segment/init.mp4\"\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:00.000Z\n\
+#EXTINF:2.000,live\n\
+https://edge-a.hls.ttvnw.net/v1/segment/SEG_500.m4s\n\
+#EXTINF:2.000,live\n\
+https://edge-a.hls.ttvnw.net/v1/segment/SEG_501.m4s\n\
+#EXT-X-TWITCH-PREFETCH:https://edge-a.hls.ttvnw.net/v1/segment/SEG_502.m4s\n\
+#EXT-X-TWITCH-PREFETCH:https://edge-a.hls.ttvnw.net/v1/segment/SEG_503.m4s\n";
+        let snap_fmp4 = parse_media_playlist("https://edge-a.hls.ttvnw.net/1440p60.m3u8", raw_fmp4);
+        let seeded_fmp4 = build_clean_snapshot_seed_segments(&snap_fmp4, true);
+        assert_eq!(seeded_fmp4.len(), 4);
+    }
+
+    #[test]
+    fn classic_swap_observer_catches_19_brands_open_daterange_and_exits_preroll_immediately() {
+        let mut st = ChannelShadowState::new("testch");
+        let url = "https://edge-a.hls.ttvnw.net/1080p60.m3u8";
+
+        // 1) Initial playlist (`checked_first_playlist == false`) with a non-Amazon brand from
+        //    Android's 19 KNOWN_AD_BRANDS (`DoubleClick|999`) AND an open stitched-ad DATERANGE.
+        let preroll_pl = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-DATERANGE:ID=\"stitched-ad-1\",CLASS=\"twitch-stitched-ad\",START-DATE=\"2026-12-10T12:00:00.000Z\"\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:00.000Z\n\
+#EXTINF:2.000,DoubleClick|999\n\
+https://edge-a.hls.ttvnw.net/v1/segment/AD_10.ts\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:02.000Z\n\
+#EXTINF:2.000,live\n\
+https://edge-a.hls.ttvnw.net/v1/segment/SEG_11.ts\n";
+        st.process_swap_observer(url, preroll_pl, "1080p60", true);
+        assert!(st.checked_first_playlist);
+        assert!(st.in_ad_break);
+        assert!(st.swap_needs_backup);
+        assert_eq!(st.ads_blocked_count, 1);
+
+        // 2) Subsequent playlists (`checked_first_playlist == true` -> single-shot!):
+        //    Old historical ad segment is STILL at the top of the sliding window, while live edge is clean.
+        //    Must NOT stay stuck in ad break for 12-20s waiting for AD_10 to age out!
+        let recovering_pl = "#EXTM3U\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:00.000Z\n\
+#EXTINF:2.000,DoubleClick|999\n\
+https://edge-a.hls.ttvnw.net/v1/segment/AD_10.ts\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:02.000Z\n\
+#EXTINF:2.000,live\n\
+https://edge-a.hls.ttvnw.net/v1/segment/SEG_11.ts\n\
+#EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:04.000Z\n\
+#EXTINF:2.000,live\n\
+https://edge-a.hls.ttvnw.net/v1/segment/SEG_12.ts\n";
+        st.process_swap_observer(url, recovering_pl, "1080p60", true);
+        assert_eq!(st.window.consecutive_clean_primary, 1);
+        assert!(st.swap_needs_backup); // holds 1 more refresh for zero ad tail flash
+
+        st.process_swap_observer(url, recovering_pl, "1080p60", true);
+        assert!(!st.in_ad_break);
+        assert!(!st.swap_needs_backup);
+    }
+
+    #[test]
+    fn shadow_player_types_order_and_exponential_backoff_match_android() {
+        assert_eq!(
+            SHADOW_PLAYER_TYPES,
+            &[
+                ("web", "frontpage", false),
+                ("web", "embed", false),
+                ("web", "thunderdome", false),
+                ("android", "autoplay", true),
+                ("web", "picture-by-picture", false),
+            ]
+        );
+        assert_eq!(shadow_warm_backoff_ms(1), 10_000);
+        assert_eq!(shadow_warm_backoff_ms(2), 20_000);
+        assert_eq!(shadow_warm_backoff_ms(3), 40_000);
+        assert_eq!(shadow_warm_backoff_ms(4), 60_000);
+        assert_eq!(shadow_warm_backoff_ms(5), 60_000);
+
+        // Classic Swap candidate #0 and #1 are android/autoplay (kd1unb anon -> ue6666)
+        assert_eq!(SWAP_BACKUP_CANDIDATES[0].platform, "android");
+        assert_eq!(SWAP_BACKUP_CANDIDATES[0].player_type, "autoplay");
+        assert_eq!(SWAP_BACKUP_CANDIDATES[0].cid_tag, "kd1unb");
+        assert_eq!(SWAP_BACKUP_CANDIDATES[1].platform, "android");
+        assert_eq!(SWAP_BACKUP_CANDIDATES[1].player_type, "autoplay");
+        assert_eq!(SWAP_BACKUP_CANDIDATES[1].cid_tag, "ue6666");
+    }
+
+    #[test]
+    fn continuity_window_clears_pdt_cache_on_source_switch_without_rejecting_primary_return() {
+        let mut win = ContinuityWindow::new();
+        let make_seg = |host: &str, name: &str, pdt_ms: i64| HlsSegment {
+            uri: format!("https://{host}.hls.ttvnw.net/v1/segment/{name}.ts"),
+            duration_sec: 2.0,
+            title: "live".into(),
+            pdt_iso: Some(format_iso_ms(pdt_ms)),
+            pdt_ms: Some(pdt_ms),
+            map_line: None,
+            key_line: None,
+            byte_range_line: None,
+            has_discontinuity: false,
+            class: SegmentClass::Content,
+        };
+
+        let base = 1_700_000_000_000i64;
+        let primary_init: Vec<HlsSegment> = (1..=5)
+            .map(|i| make_seg("edge-a", &format!("PRIM_{i}"), base + (i as i64) * 2000))
+            .collect();
+        win.ingest("primary", &primary_init, 100, 0, "avc1", "ts", "avc1", "ts");
+        assert_eq!(win.window.len(), 5);
+
+        // Shadow CDN has PDT skewed +7000ms ahead of primary (`21s, 23s, 25s` -> prev_last_end_ms = 27s)!
+        let shadow_segs = vec![
+            make_seg("edge-b", "SHAD_1", base + 21_000),
+            make_seg("edge-b", "SHAD_2", base + 23_000),
+            make_seg("edge-b", "SHAD_3", base + 25_000),
+        ];
+        let added_shadow = win.ingest("shadow@frontpage", &shadow_segs, 200, 0, "avc1", "ts", "avc1", "ts");
+        assert_eq!(added_shadow, 3);
+
+        // 1) Ad ends -> return to primary whose PDT clock is 18s / 20s (> 4s behind shadow's 27s end).
+        //    Exact Android TvShadowAdblock.kt:936-981 parity:
+        //    - Anti-stall guard re-anchors to PRIM_6 / PRIM_7
+        //    - Clears old shadow `seen_pdt_ms` / `seen_set` while keeping `seen_uri_set` intact
+        //    - Updates `last_served_end_ms` to 22s (NO cross-source `max_served_pdt_ms` stuck at 27s!)
+        let primary_return = vec![
+            make_seg("edge-a", "PRIM_6", base + 18_000),
+            make_seg("edge-a", "PRIM_7", base + 20_000),
+        ];
+        // Boundary-overlap minimizer picks PRIM_7 (closest to shadow's 27s end) and resets last_served_end_ms to 22s.
+        let added_return = win.ingest("primary", &primary_return, 110, 0, "avc1", "ts", "avc1", "ts");
+        assert_eq!(added_return, 1);
+
+        // 2) Next primary poll 2s later (`source_changed == false`):
+        //    PRIM_8 (22s) and PRIM_9 (24s) overlap shadow's old 21s/23s/25s PDTs and are < shadow's 27s end!
+        //    Without P4 (clearing `seen_pdt_ms` & removing `max_served_pdt_ms`), BOTH would be dropped -> stall!
+        //    Also include an already-seen URI (`PRIM_7`) to verify `seen_uri_set` was preserved.
+        let primary_next = vec![
+            make_seg("edge-a", "PRIM_7", base + 20_000),
+            make_seg("edge-a", "PRIM_8", base + 22_000),
+            make_seg("edge-a", "PRIM_9", base + 24_000),
+        ];
+        let added_next = win.ingest("primary", &primary_next, 111, 0, "avc1", "ts", "avc1", "ts");
+        assert_eq!(added_next, 2);
+
+        let rendered = win.emit(&["#EXTM3U".into(), "#EXT-X-TARGETDURATION:2".into()], None);
+        assert!(rendered.contains("PRIM_7.ts"));
+        assert!(rendered.contains("PRIM_8.ts"));
+        assert!(rendered.contains("PRIM_9.ts"));
     }
 }

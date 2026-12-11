@@ -1,3 +1,4 @@
+mod discord_rpc;
 mod nvdrs;
 mod sysmon;
 
@@ -20,7 +21,9 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::EnvFilter;
 
-use xtra_chat::{spawn_chat_session, ChatEvent, ChatHandle};
+use xtra_chat::{
+    fetch_third_party_emotes, fetch_twitch_badges, spawn_chat_session, ChatEvent, ChatHandle,
+};
 use xtra_core::*;
 use xtra_hls_proxy::HlsProxyServer;
 use xtra_storage::Storage;
@@ -44,6 +47,7 @@ struct AppState {
     chat_handle: Mutex<Option<ChatHandle>>,
     popout_chats: Mutex<HashMap<String, ChatHandle>>,
     sysmon: Mutex<sysmon::SysMonitor>,
+    discord_rpc: discord_rpc::DiscordRpcManager,
     events_tx: broadcast::Sender<BackendEvent>,
 }
 
@@ -118,6 +122,7 @@ struct UserProfileDto {
 struct SidebarExtrasPayload {
     followed_offline: Vec<OfflineFollowedChannel>,
     recommended_live: Vec<StreamInfo>,
+    similar_live: Vec<StreamInfo>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -421,6 +426,9 @@ async fn dispatch_command(
         "save_config" => {
             let config: AppConfig = req_json(&args, "config")?;
             xtra_core::diag::set_enabled(config.ui.debug_logs_enabled);
+            if !config.discord_rpc.enabled {
+                state.discord_rpc.disable();
+            }
             config
                 .save(&state.paths.config_file)
                 .map_err(|e| e.to_string())?;
@@ -428,6 +436,17 @@ async fn dispatch_command(
             state.proxy.update_config(config);
             Ok(Value::Null)
         }
+
+        "discord_rpc_update" => {
+            let enabled = opt_bool(&args, "enabled").unwrap_or(false);
+            let client_id = opt_str(&args, "client_id").unwrap_or_default();
+            let activity: Option<discord_rpc::DiscordActivityInput> = args
+                .get("activity")
+                .and_then(|v| if v.is_null() { None } else { serde_json::from_value(v.clone()).ok() });
+            to_val(state.discord_rpc.update(enabled, client_id, activity))
+        }
+
+        "discord_rpc_status" => to_val(state.discord_rpc.status()),
 
         "diag_get_logs" => {
             let since_id = opt_u64(&args, "since_id");
@@ -1229,6 +1248,45 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             to_val(state.proxy.vod_url(&video_id, seek_preview.as_deref()))
         }
 
+        "fetch_vod_comments" => {
+            let video_id = req_str(&args, "video_id")?;
+            let offset_secs = opt_u32(&args, "offset_secs");
+            let cursor = opt_str(&args, "cursor");
+            let twitch = state.twitch.read().clone();
+            let page = twitch
+                .fetch_vod_comments(&video_id, offset_secs, cursor.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(page)
+        }
+
+        "fetch_channel_chat_assets" => {
+            let channel_login = req_str(&args, "channel_login")?.trim().to_lowercase();
+            let mut channel_id = opt_str(&args, "channel_id").unwrap_or_default();
+            if channel_id.trim().is_empty() && !channel_login.is_empty() {
+                let twitch = state.twitch.read().clone();
+                if let Ok((uid, _, _)) = twitch.fetch_user_profile(&channel_login).await {
+                    channel_id = uid;
+                }
+            }
+            let accounts = state.storage.list_accounts().unwrap_or_default();
+            let cfg = state.config.read().clone();
+            let tok = cfg
+                .active_account_id
+                .as_deref()
+                .and_then(|id| accounts.iter().find(|a| a.user_id == id))
+                .and_then(|a| a.web_token.clone().or_else(|| a.code_token.clone()));
+            let (badges_res, emotes_res) = tokio::join!(
+                fetch_twitch_badges(&channel_login),
+                fetch_third_party_emotes(&channel_id, &channel_login, tok.as_deref()),
+            );
+            to_val(json!({
+                "channel_id": channel_id,
+                "badges": badges_res.unwrap_or_default(),
+                "emotes": emotes_res.unwrap_or_default(),
+            }))
+        }
+
         "get_proxy_status" => {
             let ch = opt_str(&args, "channel_login").or_else(|| opt_str(&args, "channel"));
             let adblock = match ch {
@@ -1580,10 +1638,13 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 
         "fetch_sidebar_extras" => {
             let languages = opt_vec_str(&args, "languages");
+            let channel_login = opt_str(&args, "channel_login")
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
             let twitch = state.twitch.read().clone();
             let (off_res, personal_res) = tokio::join!(
                 twitch.fetch_followed_offline_channels(100),
-                twitch.fetch_personal_sidebar_sections(None),
+                twitch.fetch_personal_sidebar_sections(channel_login.as_deref()),
             );
             let mut followed_offline = off_res.unwrap_or_default();
             if let Ok(local) = state.storage.list_local_follows() {
@@ -1601,7 +1662,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                     }
                 }
             }
-            let mut recommended_live = personal_res.map(|(r, _)| r).unwrap_or_default();
+            let (mut recommended_live, similar_live) = personal_res.unwrap_or_default();
             if recommended_live.is_empty() {
                 recommended_live = twitch
                     .fetch_top_streams_sorted(&languages, "RELEVANCE", 20)
@@ -1611,6 +1672,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             to_val(SidebarExtrasPayload {
                 followed_offline,
                 recommended_live,
+                similar_live,
             })
         }
 
@@ -1998,6 +2060,7 @@ async fn main() {
         chat_handle: Mutex::new(None),
         popout_chats: Mutex::new(HashMap::new()),
         sysmon: Mutex::new(sysmon::SysMonitor::new(parent_pid)),
+        discord_rpc: discord_rpc::DiscordRpcManager::start(),
         events_tx,
     });
 

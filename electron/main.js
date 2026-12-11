@@ -1390,6 +1390,9 @@ app.on('second-instance', () => {
 });
 
 app.on('before-quit', () => {
+  if (backendPort) {
+    callRustRpc('discord_rpc_update', { enabled: false, client_id: '', activity: null }).catch(() => {});
+  }
   stopBackend();
 });
 

@@ -84,11 +84,31 @@ mod win_impl {
     const ID_DRS_SET_SETTING: u32 = 0x577D_D202;
     const ID_DRS_GET_SETTING: u32 = 0x73BF_8338;
 
-    // Exact NVIDIA DRS settings shared by Google Chrome & Microsoft Edge WebView2
-    const SETTING_GSYNC_MODE: u32 = 0x10A8_79CF; // 1 = Fixed Refresh (G-SYNC OFF)
+    // Official NVAPI DRS G-SYNC / VRR / FRL setting IDs verified from `NvApiDriverSettings.h`
+    // (`Orbmu2k/nvidiaProfileInspector`):
+    // - 0x1194F158 = VRR_MODE_ID ("GSYNC - Application Mode"): 0 = Disabled/Off (default 1 = Fullscreen Only!)
+    // - 0x1094F1F7 = VRRREQUESTSTATE_ID ("GSYNC - Global Mode"): 0 = Off
+    // - 0x1094F157 = VRRFEATUREINDICATOR_ID ("GSYNC - Global Feature"): 0 = Off
+    // - 0x10A879CF = VRR_APP_OVERRIDE_ID ("GSYNC - Application State"): 4 = Fixed Refresh Rate
+    // - 0x10A879AC = VRR_APP_OVERRIDE_REQUEST_STATE_ID ("GSYNC - Application Requested State"): 4 = Fixed Refresh Rate
+    // - 0x10835002 = FRL_FPS_ID ("Frame Rate Limiter V3"): 0 = Off
+    // - 0x10835016 = APPIDLE_DYNAMIC_FRL_FPS_ID ("Idle Application Max FPS Limit"): 0 = Off
+    const SETTING_VRR_MODE: u32 = 0x1194_F158;
+    const SETTING_VRR_APP_OVERRIDE: u32 = 0x10A8_79CF;
+    const SETTING_VRR_APP_OVERRIDE_REQ: u32 = 0x10A8_79AC;
+    const REQUIRED_VRR_CHECKS: &[(u32, u32)] = &[
+        (SETTING_VRR_MODE, 0x0000_0000),
+        (SETTING_VRR_APP_OVERRIDE, 0x0000_0004),
+        (SETTING_VRR_APP_OVERRIDE_REQ, 0x0000_0004),
+    ];
     const BROWSER_COMPAT_SETTINGS: &[(u32, u32)] = &[
-        (0x10A8_79CF, 0x0000_0001), // G-SYNC = Fixed Refresh
-        (0x1083_5058, 0x0000_0001), // G-SYNC Application State = Disallow
+        (0x1194_F158, 0x0000_0000), // VRR_MODE_ID (GSYNC - Application Mode) = Off (disables Fullscreen G-SYNC!)
+        (0x1094_F1F7, 0x0000_0000), // VRRREQUESTSTATE_ID (GSYNC - Global Mode) = Off
+        (0x1094_F157, 0x0000_0000), // VRRFEATUREINDICATOR_ID (GSYNC - Global Feature) = Off
+        (0x10A8_79CF, 0x0000_0004), // VRR_APP_OVERRIDE_ID (GSYNC - Application State) = Fixed Refresh Rate
+        (0x10A8_79AC, 0x0000_0004), // VRR_APP_OVERRIDE_REQUEST_STATE_ID = Fixed Refresh Rate
+        (0x1083_5002, 0x0000_0000), // FRL_FPS_ID (Frame Rate Limiter V3) = Off
+        (0x1083_5016, 0x0000_0000), // APPIDLE_DYNAMIC_FRL_FPS_ID (Background/Idle FPS Cap) = Off
         (0x10FD_EC23, 0x0000_0001), // Vsync - Behavior Flags = None
         (0x1034_CB89, 0x0000_0000), // NVIDIA Predefined FXAA Usage = Disallowed
         (0x1035_DB89, 0x0000_0000), // NVIDIA Predefined Ansel Usage = Disallowed
@@ -285,10 +305,18 @@ mod win_impl {
             let found_app = find_app(session, app_w.as_ptr(), &mut existing_profile, &mut *app_info);
 
             let profile_handle = if found_app == NVAPI_OK && !existing_profile.is_null() {
-                // App already belongs to a profile — check if G-SYNC Fixed Refresh is already set!
-                let mut cur_set = Box::new(NvDrsSettingV1::zeroed_dword(SETTING_GSYNC_MODE, 0));
-                let st_get = get_setting(session, existing_profile, SETTING_GSYNC_MODE, &mut *cur_set);
-                if st_get == NVAPI_OK && cur_set.current_dword() == 1 {
+                // App already belongs to a profile — verify ALL critical Fullscreen G-SYNC Off +
+                // Fixed Refresh settings are present so older installs auto-upgrade seamlessly!
+                let mut all_vrr_ok = true;
+                for &(sid, expected) in REQUIRED_VRR_CHECKS {
+                    let mut cur_set = Box::new(NvDrsSettingV1::zeroed_dword(sid, 0));
+                    let st_get = get_setting(session, existing_profile, sid, &mut *cur_set);
+                    if st_get != NVAPI_OK || cur_set.current_dword() != expected {
+                        all_vrr_ok = false;
+                        break;
+                    }
+                }
+                if all_vrr_ok {
                     return NvDrsOutcome::AlreadyPresent;
                 }
                 existing_profile

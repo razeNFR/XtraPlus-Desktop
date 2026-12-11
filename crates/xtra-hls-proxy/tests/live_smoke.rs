@@ -107,6 +107,7 @@ https://ad.example/ad_1.ts\n";
         fake_preroll_ad,
         None,
         "1080p60",
+        true,
     )
     .await;
     let out_parsed = parse_media_playlist("https://edge.example/1080p60.m3u8", &out);

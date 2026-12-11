@@ -232,6 +232,18 @@ fn default_video_engine() -> String {
     "mpv".to_string()
 }
 
+fn default_adaptive_speed_max() -> f64 {
+    1.03
+}
+
+fn default_adaptive_speed_min() -> f64 {
+    0.97
+}
+
+fn default_buffer_preset() -> String {
+    "default".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerConfig {
     pub hwdec: HwDecMode,
@@ -271,6 +283,21 @@ pub struct PlayerConfig {
     /// Video playback engine: `"mpv"` (native embedded libmpv D3D11, 1440p/4K HEVC & AV1 without Windows extensions) or `"webview"` (fallback HTML5/hls.js)
     #[serde(default = "default_video_engine")]
     pub video_engine: String,
+    /// Live adaptive speed controller (disabled by default; enabled via "low_latency" or "custom" preset)
+    #[serde(default)]
+    pub adaptive_live_speed: bool,
+    /// Max catch-up playback rate when adaptive speed is enabled (1.03..=1.05)
+    #[serde(default = "default_adaptive_speed_max")]
+    pub adaptive_speed_max: f64,
+    /// Min buffer-recovery playback rate when adaptive speed is enabled (0.95..=0.97)
+    #[serde(default = "default_adaptive_speed_min")]
+    pub adaptive_speed_min: f64,
+    /// Buffer / latency preset: "default" (default: low latency fixed 1.00x) | "low_latency" | "stability" | "custom"
+    #[serde(default = "default_buffer_preset")]
+    pub buffer_preset: String,
+    /// Last manually selected video quality (used when `default_quality == "remember"`)
+    #[serde(default)]
+    pub last_selected_quality: String,
 }
 
 impl Default for PlayerConfig {
@@ -302,6 +329,11 @@ impl Default for PlayerConfig {
             hud_show_theatre: true,
             audio_boost_200: false,
             video_engine: default_video_engine(),
+            adaptive_live_speed: false,
+            adaptive_speed_max: default_adaptive_speed_max(),
+            adaptive_speed_min: default_adaptive_speed_min(),
+            buffer_preset: default_buffer_preset(),
+            last_selected_quality: String::new(),
         }
     }
 }
@@ -782,6 +814,116 @@ impl ProxyConfig {
     }
 }
 
+fn default_discord_activity_type() -> u8 {
+    3 // Watching
+}
+
+fn default_discord_status_display() -> u8 {
+    2
+}
+
+fn default_discord_timestamp_mode() -> String {
+    "session".to_string()
+}
+
+fn default_discord_details() -> String {
+    "{streamer} · {game}".to_string()
+}
+
+fn default_discord_state() -> String {
+    "{title}".to_string()
+}
+
+fn default_discord_image_mode() -> String {
+    "avatar".to_string()
+}
+
+fn default_discord_large_text() -> String {
+    "{mode} · {streamer}".to_string()
+}
+
+fn default_discord_btn1_label() -> String {
+    "Watch on Twitch".to_string()
+}
+
+fn default_discord_btn1_url() -> String {
+    "{url}".to_string()
+}
+
+fn default_discord_btn2_label() -> String {
+    "XtraPlus Desktop".to_string()
+}
+
+fn default_discord_btn2_url() -> String {
+    "https://github.com/razeNFR/XtraPlus-Desktop".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscordRpcConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub client_id: String,
+    /// Discord activity type: 3 = Watching (default), 2 = Listening, 0 = Playing
+    #[serde(default = "default_discord_activity_type")]
+    pub activity_type: u8,
+    /// Discord member-list status text: 2 = Details/Streamer (default), 1 = State/Title, 0 = App name
+    #[serde(default = "default_discord_status_display")]
+    pub status_display_type: u8,
+    /// Live timestamp source: "session" (time since you started watching, default) | "stream" (broadcaster uptime)
+    #[serde(default = "default_discord_timestamp_mode")]
+    pub timestamp_mode: String,
+    #[serde(default = "default_discord_details")]
+    pub details_template: String,
+    #[serde(default = "default_discord_state")]
+    pub state_template: String,
+    /// Large image source: "avatar" | "thumbnail" | "game"
+    #[serde(default = "default_discord_image_mode")]
+    pub large_image_mode: String,
+    #[serde(default = "default_discord_large_text")]
+    pub large_text_template: String,
+    #[serde(default = "default_true")]
+    pub show_timestamps: bool,
+    #[serde(default)]
+    pub hide_when_paused: bool,
+    #[serde(default = "default_true")]
+    pub show_button1: bool,
+    #[serde(default = "default_discord_btn1_label")]
+    pub button1_label: String,
+    #[serde(default = "default_discord_btn1_url")]
+    pub button1_url: String,
+    #[serde(default = "default_true")]
+    pub show_button2: bool,
+    #[serde(default = "default_discord_btn2_label")]
+    pub button2_label: String,
+    #[serde(default = "default_discord_btn2_url")]
+    pub button2_url: String,
+}
+
+impl Default for DiscordRpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            client_id: String::new(),
+            activity_type: default_discord_activity_type(),
+            status_display_type: default_discord_status_display(),
+            timestamp_mode: default_discord_timestamp_mode(),
+            details_template: default_discord_details(),
+            state_template: default_discord_state(),
+            large_image_mode: default_discord_image_mode(),
+            large_text_template: default_discord_large_text(),
+            show_timestamps: true,
+            hide_when_paused: false,
+            show_button1: true,
+            button1_label: default_discord_btn1_label(),
+            button1_url: default_discord_btn1_url(),
+            show_button2: true,
+            button2_label: default_discord_btn2_label(),
+            button2_url: default_discord_btn2_url(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub adblock_mode: AdblockMode,
@@ -791,6 +933,8 @@ pub struct AppConfig {
     pub ui: UiConfig,
     #[serde(default)]
     pub proxies: ProxyConfig,
+    #[serde(default)]
+    pub discord_rpc: DiscordRpcConfig,
     pub gql_client_id_web: String,
     pub gql_client_id_android: String,
     pub active_account_id: Option<String>,
@@ -805,6 +949,7 @@ impl Default for AppConfig {
             chat: ChatConfig::default(),
             ui: UiConfig::default(),
             proxies: ProxyConfig::default(),
+            discord_rpc: DiscordRpcConfig::default(),
             gql_client_id_web: "kimne78kx3ncx6brgo4mv6wki5h1ko".to_string(),
             gql_client_id_android: "kd1unb4b3q4t58fwlpcbzcbnm76a8fp".to_string(),
             active_account_id: None,
@@ -841,6 +986,14 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(!cfg.ui.debug_logs_enabled);
         assert!(cfg.ui.auto_check_updates);
+        assert!(!cfg.player.adaptive_live_speed);
+        assert!((cfg.player.adaptive_speed_max - 1.03).abs() < 1e-6);
+        assert!((cfg.player.adaptive_speed_min - 0.97).abs() < 1e-6);
+        assert_eq!(cfg.player.buffer_preset, "default");
+        assert_eq!(cfg.player.default_quality, "best");
+        assert!(cfg.player.last_selected_quality.is_empty());
+        assert!(!cfg.discord_rpc.enabled);
+        assert_eq!(cfg.discord_rpc.activity_type, 3);
     }
 
     #[test]
@@ -849,8 +1002,22 @@ mod tests {
         let ui = val.get_mut("ui").and_then(|v| v.as_object_mut()).expect("ui obj");
         ui.remove("debug_logs_enabled");
         ui.remove("auto_check_updates");
+        if let Some(p) = val.get_mut("player").and_then(|v| v.as_object_mut()) {
+            p.remove("adaptive_live_speed");
+            p.remove("adaptive_speed_max");
+            p.remove("adaptive_speed_min");
+            p.remove("buffer_preset");
+            p.remove("last_selected_quality");
+        }
+        val.as_object_mut().expect("root obj").remove("discord_rpc");
         let parsed: AppConfig = serde_json::from_value(val).expect("deserialize");
         assert!(!parsed.ui.debug_logs_enabled);
         assert!(parsed.ui.auto_check_updates);
+        assert!(!parsed.player.adaptive_live_speed);
+        assert!((parsed.player.adaptive_speed_max - 1.03).abs() < 1e-6);
+        assert!((parsed.player.adaptive_speed_min - 0.97).abs() < 1e-6);
+        assert_eq!(parsed.player.buffer_preset, "default");
+        assert!(parsed.player.last_selected_quality.is_empty());
+        assert!(!parsed.discord_rpc.enabled);
     }
 }
