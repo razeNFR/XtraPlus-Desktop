@@ -121,6 +121,13 @@ const state = {
   borderlessFullscreen: false,
   _nativeFsPendingUntil: 0,
   compatRenderActiveAtBoot: false,
+  compatRenderModeAtBoot: 'off',
+  inTray: false,
+  _watchTickPending: null,
+  _watchTickLastFlushAt: 0,
+  _adblockSyncInFlight: false,
+  _adblockLastRpcAt: 0,
+  _lastMediaSessionState: '',
   audioOnlyMode: false,
   cachedVideoLevels: [],
   pendingVideoTargetHeight: null,
@@ -768,15 +775,16 @@ async function init() {
   setInterval(tickChatSlowBar, 100);
   setInterval(pollDiagLogs, 500);
   setInterval(loadFollowedLive, 45_000);
-  setInterval(loadSidebarExtras, 120_000);
-  setInterval(() => { if (state.view === 'stats') loadDashboard(); }, 5_000);
-  setInterval(refreshActiveStreamMeta, 30_000);
+  setInterval(() => { if (!state.inTray) loadSidebarExtras(); }, 120_000);
+  setInterval(() => { if (!state.inTray && state.view === 'stats') loadDashboard(); }, 5_000);
+  setInterval(() => { if (!state.inTray) refreshActiveStreamMeta(); }, 30_000);
   setInterval(() => {
-    if (!state.isChannelOffline) refreshActiveChannelInteractions(false);
+    if (!state.inTray && !state.isChannelOffline) refreshActiveChannelInteractions(false);
   }, 45_000);
-  setInterval(sendActiveWatchHeartbeat, 60_000);
-  setInterval(() => { if (getActiveAccount()) refreshWhisperThreads(); }, 90_000);
-  setInterval(() => { if (getActiveAccount() && !state.isChannelOffline) refreshGlobalDrops(state.chatChannelLogin || '', false); }, 120_000);
+  setInterval(() => { if (!state.inTray) sendActiveWatchHeartbeat(); }, 60_000);
+  setInterval(() => { if (!state.inTray && getActiveAccount()) refreshWhisperThreads(); }, 90_000);
+  setInterval(() => { if (!state.inTray && getActiveAccount() && !state.isChannelOffline) refreshGlobalDrops(state.chatChannelLogin || '', false); }, 120_000);
+  window.addEventListener('beforeunload', () => flushWatchStatsTick());
 
   window.addEventListener('error', (ev) => {
     diagLog('APP', `JS Error: ${ev.message} (${ev.filename || ''}:${ev.lineno || 0})`, 'ERROR');
@@ -1005,7 +1013,11 @@ function buildWatchNavMetaHtml() {
     .filter((x) => x.av)
     .map((x) => `<img class="nav-watch-av" src="${escapeHtml(x.av)}" alt="" />`)
     .join('');
-  const dotCls = state.isVod ? 'nav-watch-dot is-vod' : 'nav-watch-dot';
+  const dotCls = state.isChannelOffline
+    ? 'nav-watch-dot is-offline'
+    : state.isVod
+      ? 'nav-watch-dot is-vod'
+      : 'nav-watch-dot';
   const html = `<span class="nav-watch-meta">
     <span class="${dotCls}"></span>
     ${avsHtml ? `<span class="nav-watch-avatars">${avsHtml}</span>` : ''}
@@ -1035,7 +1047,7 @@ function renderMainNav() {
       icon: state.msActive ? Icons.grid(16) : Icons.tv(16),
       extraHtml: watchMeta.html,
       tip: watchMeta.tip,
-      isLiveWatch: true,
+      isLiveWatch: !state.isChannelOffline,
     });
   }
   const visibleItems = items.filter((it) => !isNavTabHidden(it.id));
@@ -1213,13 +1225,50 @@ function applyEnhancedSharpness() {
   $('videoStage')?.classList.toggle('enhanced-sharpness', on);
 }
 
+function getEffectiveCompatRenderMode() {
+  const p = state.config?.player;
+  const raw = String(p?.compat_video_render_mode || '').trim().toLowerCase();
+  if (raw === 'off' || raw === 'no_overlays' || raw === 'opengl') return raw;
+  return p?.compat_video_render ? 'no_overlays' : 'off';
+}
+
+function flushWatchStatsTick() {
+  const pending = state._watchTickPending;
+  if (!pending) return Promise.resolve();
+  state._watchTickPending = null;
+  state._watchTickLastFlushAt = Date.now();
+  if (state.config?.ui?.watch_stats_enabled === false) return Promise.resolve();
+  if (pending.deltaMs <= 0 && pending.deltaBytes <= 0) return Promise.resolve();
+  return invoke('record_watch_tick', {
+    login: pending.login,
+    name: pending.name,
+    deltaMs: Math.round(pending.deltaMs),
+    deltaBytes: Math.round(pending.deltaBytes),
+    gameName: pending.gameName || null,
+  }).catch(() => {});
+}
+
+function cacheAvatarUrl(login, url) {
+  if (!login || !url) return;
+  const low = String(login).toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(state.avatarCache, low)) {
+    const keys = Object.keys(state.avatarCache);
+    if (keys.length >= 400) {
+      for (let i = 0; i < 80; i++) delete state.avatarCache[keys[i]];
+    }
+  }
+  state.avatarCache[low] = url;
+}
+
 function syncDesktopPrefs() {
   if (IS_POPOUT_WINDOW) return;
   const ui = state.config?.ui || {};
+  const compatMode = getEffectiveCompatRenderMode();
   invoke('sync_desktop_prefs', {
     minimize_to_tray: Boolean(ui.minimize_to_tray),
     launch_on_startup: Boolean(ui.launch_on_startup),
-    compat_video_render: Boolean(state.config?.player?.compat_video_render),
+    compat_video_render: compatMode !== 'off',
+    compat_video_render_mode: compatMode,
     tray_open_label: t('tray_open'),
     tray_quit_label: t('tray_quit'),
   }).catch(() => {});
@@ -1277,9 +1326,12 @@ function syncMediaSession() {
     const s = state.activeStream;
     const video = $('mainVideo');
     if (!s || state.isChannelOffline || state.popoutParkedChannel) {
-      navigator.mediaSession.metadata = null;
-      navigator.mediaSession.playbackState = 'none';
-      state._lastMediaSessionKey = '';
+      if (state._lastMediaSessionState !== 'none') {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+        state._lastMediaSessionKey = '';
+        state._lastMediaSessionState = 'none';
+      }
       return;
     }
     const artist = s.channel_name || s.channel_login || 'Twitch';
@@ -1296,7 +1348,11 @@ function syncMediaSession() {
         artwork: art ? [{ src: art, sizes: '300x300', type: 'image/png' }] : [],
       });
     }
-    navigator.mediaSession.playbackState = video && !video.paused ? 'playing' : 'paused';
+    const nextPlayState = video && !video.paused ? 'playing' : 'paused';
+    if (state._lastMediaSessionState !== nextPlayState) {
+      state._lastMediaSessionState = nextPlayState;
+      navigator.mediaSession.playbackState = nextPlayState;
+    }
   } catch (_) {}
 }
 
@@ -1717,7 +1773,9 @@ function detectWebViewCodecs() {
     (async () => {
       try {
         const d = await invoke('get_electron_diag');
-        state.compatRenderActiveAtBoot = Boolean(d?.compatVideoRender);
+        const bootMode = d?.compatVideoRenderMode || (d?.compatVideoRender ? 'no_overlays' : 'off');
+        state.compatRenderModeAtBoot = bootMode;
+        state.compatRenderActiveAtBoot = bootMode !== 'off';
         const gf = d?.gpuFeatures || {};
         const glRenderer = d?.auxAttributes?.glRenderer || '';
         let h264Hw = '?';
@@ -1740,7 +1798,7 @@ function detectWebViewCodecs() {
         }
         diagLog(
           'APP',
-          `Electron ${d?.electron || ''} (Chromium ${d?.chrome || ''}) · video_decode=${gf.video_decode || '?'} · gpu_compositing=${gf.gpu_compositing || '?'} · H.264=${h264Hw} · HEVC=${hevcHw}${d?.compatVideoRender ? ' · compatRender=ON' : ''}${glRenderer ? ` · ${glRenderer}` : ''}`,
+          `Electron ${d?.electron || ''} (Chromium ${d?.chrome || ''}) · video_decode=${gf.video_decode || '?'} · gpu_compositing=${gf.gpu_compositing || '?'} · H.264=${h264Hw} · HEVC=${hevcHw}${bootMode !== 'off' ? ` · compatRender=${bootMode}` : ''}${glRenderer ? ` · ${glRenderer}` : ''}`,
           'INFO'
         );
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -2752,7 +2810,7 @@ async function loadFollowedLive() {
     const freshLive = await invoke('fetch_followed_live');
     state.followedLive = freshLive;
     for (const s of state.followedLive) {
-      if (s.avatar_url) state.avatarCache[s.channel_login.toLowerCase()] = s.avatar_url;
+      if (s.avatar_url) cacheAvatarUrl(s.channel_login, s.avatar_url);
     }
 
     // Native Windows Live Notifications when a belled channel transitions offline -> live!
@@ -2793,7 +2851,7 @@ async function loadFollowedLive() {
             state.coStreamMap = { ...state.coStreamMap, ...map };
             for (const info of Object.values(map)) {
               for (const p of info?.partners || []) {
-                if (p.avatar_url && p.login) state.avatarCache[p.login.toLowerCase()] = p.avatar_url;
+                if (p.avatar_url && p.login) cacheAvatarUrl(p.login, p.avatar_url);
               }
             }
             renderSidebarFollows();
@@ -2829,10 +2887,10 @@ async function loadSidebarExtras(force = false) {
         renderSidebarSimilar();
       }
       for (const f of state.followedOffline) {
-        if (f.avatar_url) state.avatarCache[f.login.toLowerCase()] = f.avatar_url;
+        if (f.avatar_url) cacheAvatarUrl(f.login, f.avatar_url);
       }
       for (const s of state.recommendedLive) {
-        if (s.avatar_url) state.avatarCache[s.channel_login.toLowerCase()] = s.avatar_url;
+        if (s.avatar_url) cacheAvatarUrl(s.channel_login, s.avatar_url);
       }
       renderSidebarFollows();
       renderSidebarRecommended();
@@ -3329,7 +3387,7 @@ function attachSmartThumbnail(imgEl, stream) {
 }
 
 function buildStreamCardElement(s, container, streamsRef) {
-  if (s.avatar_url) state.avatarCache[s.channel_login.toLowerCase()] = s.avatar_url;
+  if (s.avatar_url) cacheAvatarUrl(s.channel_login, s.avatar_url);
   const followed = isKnownFollowed(s.channel_login);
   const fav = isFavoriteChannel(s.channel_login);
   const uptime = fmtUptime(s.started_at);
@@ -4389,7 +4447,9 @@ function renderChannelProfileHeader() {
               <button id="btnChProfAddMulti" class="btn secondary small">${Icons.grid(13)}<span>+ Multi-Stream</span></button>
             </div>
           </div>`
-        : ''
+        : `<div class="ch-prof-actions">
+            <button id="btnChProfOfflineChat" class="btn secondary small">${Icons.chat(14)}<span>${escapeHtml(t('ch_offline_chat'))}</span></button>
+          </div>`
     }`;
 
   if (live) {
@@ -4409,6 +4469,21 @@ function renderChannelProfileHeader() {
     });
   } else {
     stopChannelProfilePreview();
+    $('btnChProfOfflineChat')?.addEventListener('click', () => {
+      openStream({
+        stream_id: '',
+        channel_id: cp.channel_id || '',
+        channel_login: cp.login,
+        channel_name: cp.display_name || cp.login,
+        title: '',
+        game_name: '',
+        viewer_count: 0,
+        started_at: null,
+        thumbnail_url: '',
+        avatar_url: cp.avatar_url || '',
+        is_live: false,
+      });
+    });
   }
   $('btnChProfFollow')?.addEventListener('click', async () => {
     const want = !cp.following;
@@ -5438,14 +5513,17 @@ function startOfflineGracePeriod(reason = 'api') {
 }
 
 function hideOfflineChannelBanner() {
+  const wasOffline = state.isChannelOffline;
   state.isChannelOffline = false;
   clearOfflineGraceState();
   clearOfflineAutoResumeTimer();
+  $('watchChannelBar')?.querySelector('.channel-action-group')?.classList.remove('hidden');
   const ov = $('videoOfflineOverlay');
   if (ov) {
     ov.classList.add('hidden');
     ov.innerHTML = '';
   }
+  if (wasOffline) renderMainNav();
 }
 
 function showOfflineChannelBanner(stream) {
@@ -5465,8 +5543,10 @@ function showOfflineChannelBanner(stream) {
   }
   $('videoLoader')?.classList.add('hidden');
   $('watchAvatarLive')?.classList.add('hidden');
+  $('watchChannelBar')?.querySelector('.channel-action-group')?.classList.add('hidden');
   $('watchViewers').innerHTML = '';
   $('watchUptime').textContent = t('offline');
+  renderMainNav();
   if (typeof syncDiscordRichPresence === 'function') syncDiscordRichPresence(true);
   const ov = $('videoOfflineOverlay');
   if (!ov) return;
@@ -5555,12 +5635,26 @@ async function refreshActiveStreamMeta() {
   } catch (_) {}
 }
 
-async function openByLogin(login, displayName) {
+async function openByLogin(login, displayName, avatarUrl = '') {
   const clean = (login || '').trim().toLowerCase();
   if (!clean) return;
-  const fresh = await invoke('fetch_channel_live_status', { login: clean }).catch(() => null);
-  if (fresh) {
+  let fresh = null;
+  let apiFailed = false;
+  try {
+    fresh = await invoke('fetch_channel_live_status', { login: clean });
+  } catch (_) {
+    apiFailed = true;
+  }
+  if (fresh && fresh.is_live) {
     openStream(fresh);
+    return;
+  }
+  if (!apiFailed) {
+    openChannelProfile({
+      login: clean,
+      display_name: displayName || clean,
+      avatar_url: avatarUrl || findKnownAvatar(clean) || '',
+    });
     return;
   }
   openStream({
@@ -5573,7 +5667,7 @@ async function openByLogin(login, displayName) {
     viewer_count: 0,
     started_at: null,
     thumbnail_url: '',
-    avatar_url: '',
+    avatar_url: avatarUrl || findKnownAvatar(clean) || '',
     is_live: true,
   });
 }
@@ -5587,6 +5681,7 @@ async function openStream(stream, opts = {}) {
   if (!opts?.keepPopoutPlaceholder) {
     hidePopoutStagePlaceholder();
   }
+  flushWatchStatsTick();
   flushVodProgressNow();
   if (state.msActive) exitMultiStream(false);
   if (state.extPipActive) window.exitExternalPip?.(false);
@@ -5640,14 +5735,14 @@ async function openStream(stream, opts = {}) {
   $('mainVideo').style.transform = '';
   $('mainVideo').playbackRate = 1.0;
   $('dvrDmcaLayer').innerHTML = '';
-  $('watchAvatarLive').classList.remove('hidden');
+  $('watchAvatarLive').classList.toggle('hidden', stream.is_live === false);
   $('btnGoLive').classList.add('hidden');
   $('channelLowerSection').classList.remove('hidden');
   applyHudButtonVisibility();
   syncPipOverlaysForActiveStream();
 
   $('watchStreamerName').textContent = stream.channel_name || stream.channel_login;
-  $('watchTitle').textContent = stream.title || t('live_now');
+  $('watchTitle').textContent = stream.title || (stream.is_live === false ? t('offline') : t('live_now'));
   renderWatchCategoryButton(stream.game_name || '');
   $('watchViewers').innerHTML = stream.viewer_count ? `${Icons.user(16)} ${Number(stream.viewer_count).toLocaleString('fr-FR')}` : '';
   $('watchUptime').textContent = fmtUptime(stream.started_at);
@@ -5710,10 +5805,12 @@ async function openStream(stream, opts = {}) {
     applyAudioSettings();
   }
 
-  invoke('record_stream_opened', {
-    login: loginSnap,
-    name: stream.channel_name || loginSnap,
-  }).catch(() => {});
+  if (state.config?.ui?.watch_stats_enabled !== false) {
+    invoke('record_stream_opened', {
+      login: loginSnap,
+      name: stream.channel_name || loginSnap,
+    }).catch(() => {});
+  }
 
   connectChatTo(loginSnap, stream.channel_id || '', stream.channel_name || loginSnap);
 
@@ -5744,6 +5841,7 @@ async function openStream(stream, opts = {}) {
 }
 
 async function openVod(vod) {
+  flushWatchStatsTick();
   flushVodProgressNow();
   if (state.msActive) exitMultiStream(false);
   if (state.extPipActive) window.exitExternalPip?.(false);
@@ -6617,6 +6715,7 @@ function tickSecondaryLivePlayers(targets) {
 }
 
 function tickLiveLatencyController() {
+  if (state.inTray) return;
   const video = $('mainVideo');
   const hls = state.hls;
   const ctrl = state.liveLatencyCtrl;
@@ -7838,6 +7937,7 @@ async function restoreLastMultiStream() {
 }
 
 function stopMainPlayer() {
+  flushWatchStatsTick();
   flushVodProgressNow();
   if (isAppFullscreen()) {
     exitAppFullscreen();
@@ -8945,6 +9045,10 @@ async function renderChannelAboutInto(aboutPanel, login) {
     let info = state.channelAboutCache[login];
     if (!info) {
       info = await invoke('fetch_channel_about', { login });
+      const aboutKeys = Object.keys(state.channelAboutCache);
+      if (aboutKeys.length >= 50) {
+        for (let i = 0; i < 10; i++) delete state.channelAboutCache[aboutKeys[i]];
+      }
       state.channelAboutCache[login] = info;
     }
 
@@ -10568,7 +10672,7 @@ async function refreshActiveCoStreamInfo() {
     if (info) {
       state.coStreamMap[cid] = info;
       for (const p of info.partners || []) {
-        if (p.avatar_url && p.login) state.avatarCache[p.login.toLowerCase()] = p.avatar_url;
+        if (p.avatar_url && p.login) cacheAvatarUrl(p.login, p.avatar_url);
       }
       // Symmetrically update followed partners in sidebar immediately too
       if ((info.partners || []).length > 0) {
@@ -12633,6 +12737,7 @@ function startChatSlowCooldown(seconds) {
 }
 
 function tickChatSlowBar() {
+  if (state.inTray) return;
   const prog = $('chatSlowProgress');
   const btn = $('btnSendChat');
   if (!prog || !btn) return;
@@ -15940,6 +16045,7 @@ function applyAllChatOptionsLive(changedKey = null) {
 }
 
 function flushChatQueue() {
+  if (state.inTray) return;
   reconcileChatHoverPause();
   drainDelayedChatQueue();
   if (!state.chatQueue.length) return;
@@ -17620,6 +17726,7 @@ function buildSettingsSearchIndex() {
     { key: 'sys_startup', cat: 'system', sub: '', title: t('set_sys_startup'), desc: t('set_sys_startup_desc'), crumb: crumb('system') },
     { key: 'sys_update', cat: 'system', sub: '', title: t('set_sys_auto_update'), desc: t('set_sys_auto_update_desc'), crumb: crumb('system') },
     { key: 'sys_logs', cat: 'system', sub: '', title: t('set_sys_logs'), desc: t('set_sys_logs_desc'), crumb: crumb('system') },
+    { key: 'sys_watch_stats', cat: 'system', sub: '', title: t('set_sys_watch_stats'), desc: t('set_sys_watch_stats_desc'), crumb: crumb('system') },
     { key: 'sys_backup', cat: 'system', sub: '', title: t('set_sys_backup'), desc: t('set_sys_backup_desc'), crumb: crumb('system') },
     { key: '', cat: 'about', sub: '', title: t('set_cat_about'), desc: t('about_hw_title'), crumb: crumb('about') },
   ];
@@ -18945,11 +19052,16 @@ function renderSettingsPane() {
           'native_fs'
         )}
         ${(() => {
-          const wantCompat = Boolean(c.player.compat_video_render);
-          const needsRestart = wantCompat !== Boolean(state.compatRenderActiveAtBoot);
+          const curCompat = getEffectiveCompatRenderMode();
+          const bootCompat = state.compatRenderModeAtBoot || 'off';
+          const needsRestart = curCompat !== bootCompat;
           const ctrl = `<div style="display:flex;align-items:center;gap:10px">
             ${needsRestart ? `<button type="button" id="btnRestartCompatRender" class="btn primary small">${Icons.refresh(13)}<span>${escapeHtml(t('btn_restart_app'))}</span></button>` : ''}
-            <button class="switch ${wantCompat ? 'on' : ''}" data-toggle="compat_video_render"></button>
+            <select id="setCompatRenderMode" class="pro-select small">
+              <option value="off" ${curCompat === 'off' ? 'selected' : ''}>${escapeHtml(t('set_compat_off'))}</option>
+              <option value="no_overlays" ${curCompat === 'no_overlays' ? 'selected' : ''}>${escapeHtml(t('set_compat_no_overlays'))}</option>
+              <option value="opengl" ${curCompat === 'opengl' ? 'selected' : ''}>${escapeHtml(t('set_compat_opengl'))}</option>
+            </select>
           </div>`;
           return settingRow(
             Icons.shield(15),
@@ -19053,6 +19165,17 @@ function renderSettingsPane() {
     $('btnRestartCompatRender')?.addEventListener('click', () => {
       invoke('relaunch_app').catch(() => {});
     });
+    $('setCompatRenderMode')?.addEventListener('change', async (e) => {
+      const next = ['off', 'no_overlays', 'opengl'].includes(e.target.value) ? e.target.value : 'off';
+      c.player.compat_video_render_mode = next;
+      c.player.compat_video_render = next !== 'off';
+      await persistConfig();
+      syncDesktopPrefs();
+      if (next !== (state.compatRenderModeAtBoot || 'off')) {
+        showToast(t('toast_restart_required'));
+      }
+      renderSettingsPane();
+    });
     pane.querySelectorAll('[data-toggle]').forEach((sw) => {
       sw.onclick = async () => {
         const k = sw.dataset.toggle;
@@ -19061,12 +19184,6 @@ function renderSettingsPane() {
           c.player.volume_percent = 100;
         }
         await persistConfig();
-        if (k === 'compat_video_render') {
-          syncDesktopPrefs();
-          if (Boolean(c.player.compat_video_render) !== Boolean(state.compatRenderActiveAtBoot)) {
-            showToast(t('toast_restart_required'));
-          }
-        }
         applyAudioSettings();
         applyEnhancedSharpness();
         applyHudButtonVisibility();
@@ -19456,6 +19573,7 @@ function renderSettingsPane() {
     });
   } else if (state.settingsCat === 'system') {
     const diagOn = Boolean(state.config.ui.debug_logs_enabled);
+    const watchStatsOn = state.config.ui.watch_stats_enabled !== false;
     const autoUpdOn = state.config.ui.auto_check_updates !== false;
     const trayOn = Boolean(state.config.ui.minimize_to_tray);
     const startupOn = Boolean(state.config.ui.launch_on_startup);
@@ -19472,6 +19590,7 @@ function renderSettingsPane() {
         ${settingsGroupHead(Icons.terminal(14), escapeHtml(t('set_sys_sec_diag')))}
         ${settingRow(Icons.download(15), 'tone-accent', escapeHtml(t('set_sys_auto_update')), escapeHtml(t('set_sys_auto_update_desc')), `<button id="toggleAutoUpdate" class="switch ${autoUpdOn ? 'on' : ''}"></button>`, 'sys_update')}
         ${settingRow(Icons.terminal(15), 'tone-accent', escapeHtml(t('set_sys_logs')), escapeHtml(t('set_sys_logs_desc')), `<button id="toggleDebugLogs" class="switch ${diagOn ? 'on' : ''}"></button>`, 'sys_logs')}
+        ${settingRow(Icons.chart(15), 'tone-green', escapeHtml(t('set_sys_watch_stats')), escapeHtml(t('set_sys_watch_stats_desc')), `<button id="toggleWatchStats" class="switch ${watchStatsOn ? 'on' : ''}"></button>`, 'sys_watch_stats')}
         ${settingRow(Icons.hardDrive(15), 'tone-purple', escapeHtml(t('set_sys_storage')), escapeHtml(state.isPortable ? t('set_sys_portable') : t('set_sys_installed')), `<span style="font-size:12px;color:var(--muted)">${escapeHtml(state.dataDir)}</span>`)}
         ${settingRow(Icons.server(15), 'tone-green', escapeHtml(t('set_sys_proxy')), escapeHtml(t('set_sys_proxy_desc')), `<span class="status-chip ok" style="font-family:ui-monospace,monospace">127.0.0.1:${state.proxyPort}</span>`)}
         ${settingRow(Icons.info(15), '', escapeHtml(t('set_sys_ver')), 'XtraPlus Desktop — AGPLv3', `<span class="proxy-chip">v${escapeHtml(state.version)}</span>`)}
@@ -19517,6 +19636,15 @@ function renderSettingsPane() {
       renderMainNav();
       renderSettingsPane();
       showToast(state.config.ui.debug_logs_enabled ? t('toast_diag_on') : t('toast_diag_off'));
+    };
+    $('toggleWatchStats').onclick = async () => {
+      const next = state.config.ui.watch_stats_enabled === false;
+      if (!next) {
+        await flushWatchStatsTick();
+      }
+      state.config.ui.watch_stats_enabled = next;
+      await persistConfig();
+      renderSettingsPane();
     };
     $('btnExportFullBackup').onclick = async () => {
       try {
@@ -20724,6 +20852,7 @@ async function loadDashboard() {
     renderStatsContent();
     return;
   }
+  await flushWatchStatsTick();
   state.dashboard = await invoke('get_dashboard_snapshot');
   renderStatsContent();
 }
@@ -21423,6 +21552,7 @@ function drawSmoothStatsChart(d) {
 
 // ==================== SMOOTH 100ms ADBLOCK PROGRESS BAR + 500ms SWAP SYNC ====================
 function tickAdblockProgressBar() {
+  if (state.inTray) return;
   const b = state.adBadgeState;
   const pill = $('adblockOverlayPill');
   if (!b || !pill || pill.classList.contains('hidden')) return;
@@ -21454,7 +21584,8 @@ function tickAdblockProgressBar() {
   }
 }
 
-async function syncAdblockStatus() {
+async function syncAdblockStatus(force = false) {
+  if (state.inTray) return;
   if (!state.activeStream) {
     state.adBadgeState = null;
     $('adblockOverlayPill')?.classList.add('hidden');
@@ -21466,7 +21597,7 @@ async function syncAdblockStatus() {
 
   // Real decoded live video quality indicator on HUD (reads active visible player!)
   const qBtn = $('btnHudQuality');
-  if (qBtn) {
+  if (qBtn && !state.isChannelOffline) {
     if (state.audioOnlyMode) {
       qBtn.textContent = 'Audio';
       qBtn.classList.add('is-audio');
@@ -21481,6 +21612,40 @@ async function syncAdblockStatus() {
     }
   }
 
+  if (state.isChannelOffline) return;
+  if (
+    activeVideo &&
+    activeVideo.paused &&
+    !state.showStatsNerds &&
+    !state.swapBackupActive &&
+    !state.swapHidingAd &&
+    !state.swapBackupStarting
+  ) {
+    return;
+  }
+  if (state._adblockSyncInFlight) return;
+  const nowMs = Date.now();
+  const inAdFlow = Boolean(
+    state.lastAdInBreak ||
+      state.swapBackupActive ||
+      state.swapBackupStarting ||
+      state.swapHidingAd ||
+      state.swapReturning
+  );
+  const forceStatsInit = Boolean(state.showStatsNerds && !$('statsNerdsOverlay')?.dataset?.v2Init);
+  const minGapMs = inAdFlow
+    ? 240
+    : state.isVod
+      ? state.showStatsNerds
+        ? 950
+        : 1800
+      : document.hidden
+        ? 1000
+        : 480;
+  if (!force && !forceStatsInit && nowMs - (state._adblockLastRpcAt || 0) < minGapMs) return;
+
+  state._adblockSyncInFlight = true;
+  state._adblockLastRpcAt = nowMs;
   try {
     const st = await invoke('get_proxy_status', {
       channel_login: state.activeStream?.channel_login || '',
@@ -21509,14 +21674,16 @@ async function syncAdblockStatus() {
       const pubs = Math.max(1, state.activeAdBreakPubs || 1);
       state.activeAdBreakStartMs = 0;
       state.activeAdBreakPubs = 0;
-      invoke('record_ad_break', {
-        login: state.activeStream.channel_login,
-        durationMs: durMs,
-        pubsCount: pubs,
-        midroll: true,
-        engine: eng,
-        quality: qual,
-      }).catch(() => {});
+      if (state.config?.ui?.watch_stats_enabled !== false) {
+        invoke('record_ad_break', {
+          login: state.activeStream.channel_login,
+          durationMs: durMs,
+          pubsCount: pubs,
+          midroll: true,
+          engine: eng,
+          quality: qual,
+        }).catch(() => {});
+      }
     }
 
     if (ab.twitch_clock_calibrated && Number.isFinite(ab.twitch_clock_offset_ms)) {
@@ -22043,7 +22210,10 @@ async function syncAdblockStatus() {
           .join('');
       }
     }
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    state._adblockSyncInFlight = false;
+  }
 }
 
 // ==================== PERIODIC TICK (DVR Timeline + Watch Stats) ====================
@@ -22056,6 +22226,7 @@ function getCurrentLiveUptimeSecs() {
 }
 
 async function onSecondTick() {
+  if (state.inTray) return;
   const video = $('mainVideo');
   const now = Date.now();
   const deltaMs = Math.min(5000, now - state.lastTickAt);
@@ -22137,13 +22308,24 @@ async function onSecondTick() {
     if (!video.paused && (video.readyState >= 2 || state.swapBackupActive)) {
       const bytes = state.watchBytesAcc;
       state.watchBytesAcc = 0;
-      invoke('record_watch_tick', {
-        login: state.activeStream.channel_login,
-        name: state.activeStream.channel_name || state.activeStream.channel_login,
-        deltaMs,
-        deltaBytes: bytes,
-        gameName: state.activeStream.game_name || null,
-      });
+      if (state.config?.ui?.watch_stats_enabled !== false) {
+        const login = state.activeStream.channel_login;
+        const name = state.activeStream.channel_name || login;
+        const gameName = state.activeStream.game_name || null;
+        if (state._watchTickPending && state._watchTickPending.login !== login) {
+          flushWatchStatsTick();
+        }
+        if (!state._watchTickPending) {
+          state._watchTickPending = { login, name, deltaMs: 0, deltaBytes: 0, gameName };
+          if (!state._watchTickLastFlushAt) state._watchTickLastFlushAt = now;
+        }
+        state._watchTickPending.deltaMs += deltaMs;
+        state._watchTickPending.deltaBytes += bytes;
+        if (gameName) state._watchTickPending.gameName = gameName;
+        if (now - (state._watchTickLastFlushAt || 0) >= 15_000) {
+          flushWatchStatsTick();
+        }
+      }
     }
     if (state.inMiniPlayer) updateMiniPlayerMeta();
     if (!IS_POPOUT_WINDOW && state.config?.discord_rpc?.enabled) {
@@ -22647,12 +22829,25 @@ function bindTauriEvents() {
 
   listen('app-entered-tray', () => {
     if (IS_POPOUT_WINDOW) return;
+    state.inTray = true;
+    flushWatchStatsTick();
     if (state.msActive) exitMultiStream(false);
     clearAllPipOverlays();
     if (state.activeStream) stopMainPlayer();
     setSleepTimer(0, true);
     syncPowerSaveBlocker();
     syncMediaSession();
+  });
+
+  listen('app-left-tray', () => {
+    if (IS_POPOUT_WINDOW) return;
+    const wasInTray = state.inTray;
+    state.inTray = false;
+    state.lastTickAt = Date.now();
+    if (wasInTray) {
+      loadSidebarExtras(true);
+      if (getActiveAccount()) refreshWhisperThreads();
+    }
   });
 
   listen('window-fullscreen-changed', (ev) => {
@@ -25198,6 +25393,10 @@ function bindEvents() {
   });
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
+      if (state.inTray) {
+        state.inTray = false;
+        state.lastTickAt = Date.now();
+      }
       flushHiddenChatRerenderIfNeeded();
     }
   });
@@ -25725,6 +25924,7 @@ function bindEvents() {
     syncMediaSession();
   });
   $('mainVideo')?.addEventListener('pause', () => {
+    flushWatchStatsTick();
     syncPowerSaveBlocker();
     syncMediaSession();
   });

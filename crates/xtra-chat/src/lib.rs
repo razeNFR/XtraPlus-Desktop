@@ -143,6 +143,7 @@ pub enum ChatCommand {
 
 pub struct ChatHandle {
     pub cmd_tx: mpsc::UnboundedSender<ChatCommand>,
+    bg_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl ChatHandle {
@@ -155,6 +156,17 @@ impl ChatHandle {
 
     pub fn disconnect(&self) {
         let _ = self.cmd_tx.send(ChatCommand::Disconnect);
+        if let Ok(mut tasks) = self.bg_tasks.lock() {
+            for h in tasks.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
+impl Drop for ChatHandle {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }
 
@@ -172,6 +184,8 @@ pub fn spawn_chat_session(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ChatCommand>();
     let ch = channel_login.trim().to_lowercase();
 
+    let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(4);
+
     // Load Twitch (global + user unlocked + channel) + 7TV / BTTV / FFZ global & channel emotes in background
     {
         let cid = channel_id.clone();
@@ -180,7 +194,7 @@ pub fn spawn_chat_session(
         let client_id_em = client_id.clone();
         let uid_em = user_id.clone();
         let tx = event_tx.clone();
-        tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             if let Ok(emotes) = fetch_third_party_emotes(
                 &cid,
                 &ch_em,
@@ -192,45 +206,43 @@ pub fn spawn_chat_session(
             {
                 let _ = tx.send(ChatEvent::EmotesLoaded(emotes));
             }
-        });
+        }));
     }
 
     // Load real Twitch global + channel chat badge images in background (zero auth required!)
     {
         let ch_bg = ch.clone();
         let tx = event_tx.clone();
-        tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             if let Ok(badges) = fetch_twitch_badges(&ch_bg).await {
                 let _ = tx.send(ChatEvent::BadgesLoaded(badges));
             }
-        });
+        }));
     }
 
     // Load recent messages via Robotty API
     {
         let ch_hist = ch.clone();
         let tx = event_tx.clone();
-        tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             if let Ok(msgs) = fetch_recent_messages(&ch_hist, 45).await {
                 for m in msgs {
                     let _ = tx.send(ChatEvent::Message(m));
                 }
             }
-        });
+        }));
     }
 
     // Subscribe to Twitch PubSub outgoing raid events (`raid.<channel_id>`) while chat session is active!
-    let raid_task = if !channel_id.trim().is_empty() {
+    if !channel_id.trim().is_empty() {
         let cid_raid = channel_id.trim().to_string();
         let tx_raid = event_tx.clone();
-        Some(tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             run_raid_pubsub_listener(cid_raid, tx_raid).await;
-        }))
-    } else {
-        None
-    };
+        }));
+    }
 
-    tokio::spawn(async move {
+    let irc_task = tokio::spawn(async move {
         let my_nick_lower = nick.as_deref().map(|s| s.to_lowercase());
         let mut read_only_anon = oauth_token.is_none() || nick.is_none();
         let mut banned_read_only = false;
@@ -417,12 +429,13 @@ pub fn spawn_chat_session(
                 }
             }
         }
-        if let Some(h) = raid_task {
-            h.abort();
-        }
     });
+    bg_tasks.push(irc_task);
 
-    ChatHandle { cmd_tx }
+    ChatHandle {
+        cmd_tx,
+        bg_tasks: std::sync::Mutex::new(bg_tasks),
+    }
 }
 
 async fn run_raid_pubsub_listener(

@@ -312,9 +312,12 @@ pub struct PlayerConfig {
     /// Use native HTML5 requestFullscreen instead of borderless Electron window fullscreen (OFF by default: borderless fullscreen avoids Windows DWM/MPO stutter with chat)
     #[serde(default)]
     pub native_fullscreen_mode: bool,
-    /// Compatible video rendering mode on Windows (disables Chromium DirectComposition on next launch to avoid fullscreen+chat GPU stutter on some NVIDIA/Windows setups; OFF by default)
+    /// Compatible video rendering mode on Windows (legacy boolean kept for backwards compatibility; migrated to `compat_video_render_mode`)
     #[serde(default)]
     pub compat_video_render: bool,
+    /// Compatible video rendering mode on Windows: "off" (default) | "no_overlays" (disables MPO video overlays without breaking Windows 11 Alt+Tab) | "opengl" (alternative OpenGL backend)
+    #[serde(default)]
+    pub compat_video_render_mode: String,
     /// Multi-Stream quality profile: "auto" (PC default) | "potato" | "low" | "medium" | "balanced" | "high" | "max" | "custom"
     #[serde(default = "default_ms_quality_profile")]
     pub multistream_quality_profile: String,
@@ -360,6 +363,7 @@ impl Default for PlayerConfig {
             enhanced_sharpness: false,
             native_fullscreen_mode: false,
             compat_video_render: false,
+            compat_video_render_mode: String::new(),
             multistream_quality_profile: default_ms_quality_profile(),
             multistream_custom_caps: default_ms_custom_caps(),
         }
@@ -600,6 +604,9 @@ pub struct UiConfig {
     /// Suppress Windows live notifications while watching a stream in fullscreen (OFF by default)
     #[serde(default)]
     pub dnd_fullscreen_notifs: bool,
+    /// Record local watch statistics (watch time, bandwidth, top channels, ad breaks) in local SQLite (ON by default)
+    #[serde(default = "default_true")]
+    pub watch_stats_enabled: bool,
 }
 
 fn default_custom_accent_hex() -> String {
@@ -651,6 +658,7 @@ impl Default for UiConfig {
             minimize_to_tray: false,
             launch_on_startup: false,
             dnd_fullscreen_notifs: false,
+            watch_stats_enabled: true,
         }
     }
 }
@@ -1043,12 +1051,14 @@ mod tests {
         assert!(!cfg.player.enhanced_sharpness);
         assert!(!cfg.player.native_fullscreen_mode);
         assert!(!cfg.player.compat_video_render);
+        assert!(cfg.player.compat_video_render_mode.is_empty());
         assert_eq!(cfg.player.multistream_quality_profile, "auto");
         assert_eq!(cfg.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
         assert!(!cfg.chat.auto_claim_drops_enabled);
         assert!(!cfg.ui.minimize_to_tray);
         assert!(!cfg.ui.launch_on_startup);
         assert!(!cfg.ui.dnd_fullscreen_notifs);
+        assert!(cfg.ui.watch_stats_enabled);
         assert!(!cfg.discord_rpc.enabled);
         assert_eq!(cfg.discord_rpc.activity_type, 3);
     }
@@ -1062,6 +1072,7 @@ mod tests {
         ui.remove("minimize_to_tray");
         ui.remove("launch_on_startup");
         ui.remove("dnd_fullscreen_notifs");
+        ui.remove("watch_stats_enabled");
         if let Some(p) = val.get_mut("player").and_then(|v| v.as_object_mut()) {
             p.remove("adaptive_live_speed");
             p.remove("adaptive_speed_max");
@@ -1071,6 +1082,7 @@ mod tests {
             p.remove("enhanced_sharpness");
             p.remove("native_fullscreen_mode");
             p.remove("compat_video_render");
+            p.remove("compat_video_render_mode");
             p.remove("multistream_quality_profile");
             p.remove("multistream_custom_caps");
         }
@@ -1084,6 +1096,7 @@ mod tests {
         assert!(!parsed.ui.minimize_to_tray);
         assert!(!parsed.ui.launch_on_startup);
         assert!(!parsed.ui.dnd_fullscreen_notifs);
+        assert!(parsed.ui.watch_stats_enabled);
         assert!(!parsed.player.adaptive_live_speed);
         assert!((parsed.player.adaptive_speed_max - 1.03).abs() < 1e-6);
         assert!((parsed.player.adaptive_speed_min - 0.97).abs() < 1e-6);
@@ -1092,6 +1105,7 @@ mod tests {
         assert!(!parsed.player.enhanced_sharpness);
         assert!(!parsed.player.native_fullscreen_mode);
         assert!(!parsed.player.compat_video_render);
+        assert!(parsed.player.compat_video_render_mode.is_empty());
         assert_eq!(parsed.player.multistream_quality_profile, "auto");
         assert_eq!(parsed.player.multistream_custom_caps, [0, 720, 720, 480, 480]);
         assert!(!parsed.chat.auto_claim_drops_enabled);

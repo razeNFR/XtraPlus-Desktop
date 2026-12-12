@@ -36,39 +36,54 @@ function getCompatRenderFlagPath() {
   }
 }
 
-function readCompatVideoRenderFlag() {
+function normalizeCompatRenderMode(mode, legacyBool = false) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (m === 'no_overlays' || m === 'opengl' || m === 'off') return m;
+  return legacyBool ? 'no_overlays' : 'off';
+}
+
+function readCompatVideoRenderMode() {
   try {
     const p = getCompatRenderFlagPath();
-    if (!p || !fs.existsSync(p)) return false;
+    if (!p || !fs.existsSync(p)) return 'off';
     const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
-    return Boolean(raw && raw.compat_video_render);
+    if (!raw || typeof raw !== 'object') return 'off';
+    return normalizeCompatRenderMode(raw.compat_video_render_mode, Boolean(raw.compat_video_render));
   } catch (_) {
-    return false;
+    return 'off';
   }
 }
 
-function writeCompatVideoRenderFlag(enabled) {
+function writeCompatVideoRenderMode(mode) {
   if (SMOKE_TEST) return;
   try {
     const p = getCompatRenderFlagPath();
     if (!p) return;
+    const norm = normalizeCompatRenderMode(mode, false);
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify({ compat_video_render: Boolean(enabled) }), 'utf8');
+    fs.writeFileSync(
+      p,
+      JSON.stringify({ compat_video_render_mode: norm, compat_video_render: norm !== 'off' }),
+      'utf8'
+    );
   } catch (_) {}
 }
 
-const COMPAT_VIDEO_RENDER = !process.argv.includes('--smoke-test') && readCompatVideoRenderFlag();
+const COMPAT_VIDEO_RENDER_MODE = process.argv.includes('--smoke-test') ? 'off' : readCompatVideoRenderMode();
 
 app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch(
   'disable-features',
-  COMPAT_VIDEO_RENDER
+  COMPAT_VIDEO_RENDER_MODE !== 'off'
     ? 'CalculateNativeWinOcclusion,DirectCompositionVideoOverlays'
     : 'CalculateNativeWinOcclusion'
 );
-if (COMPAT_VIDEO_RENDER) {
-  app.commandLine.appendSwitch('disable-direct-composition');
+if (COMPAT_VIDEO_RENDER_MODE === 'no_overlays') {
+  // Disables ONLY hardware MPO video overlays while keeping DirectComposition window management intact (zero Windows 11 Alt+Tab ghost windows!)
+  app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
+} else if (COMPAT_VIDEO_RENDER_MODE === 'opengl') {
+  app.commandLine.appendSwitch('use-angle', 'gl');
   app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
 }
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
@@ -202,6 +217,10 @@ async function applyPopoutStreamerIcon(win, login, channelName, avatarUrl) {
       const icoPath = path.join(dir, `${safeLogin}_${hash8}.ico`);
       fs.writeFileSync(icoPath, built.icoBuf);
       cached = { image: built.image, icoPath };
+      if (popoutIconCache.size >= 40) {
+        const oldestKey = popoutIconCache.keys().next().value;
+        if (oldestKey) popoutIconCache.delete(oldestKey);
+      }
       popoutIconCache.set(url, cached);
     }
     if (win.isDestroyed()) return;
@@ -547,11 +566,29 @@ function setPowerSaveBlock(active) {
   return false;
 }
 
+function pruneStalePopoutIcons() {
+  if (SMOKE_TEST) return;
+  try {
+    const dir = path.join(os.tmpdir(), 'xtraplus-popout-icons');
+    if (!fs.existsSync(dir)) return;
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.ico')) continue;
+      const full = path.join(dir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.mtimeMs < cutoff) fs.unlinkSync(full);
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
 function restoreMainWindowFromTray() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+    emitToWindow(mainWindow, 'app-left-tray', null);
   }
 }
 
@@ -605,8 +642,10 @@ function handleSyncDesktopPrefs(args = {}) {
   if (typeof args.minimize_to_tray === 'boolean') {
     minimizeToTray = args.minimize_to_tray;
   }
-  if (typeof args.compat_video_render === 'boolean') {
-    writeCompatVideoRenderFlag(args.compat_video_render);
+  if (typeof args.compat_video_render_mode === 'string' && args.compat_video_render_mode.trim()) {
+    writeCompatVideoRenderMode(args.compat_video_render_mode);
+  } else if (typeof args.compat_video_render === 'boolean') {
+    writeCompatVideoRenderMode(args.compat_video_render ? 'no_overlays' : 'off');
   }
   if (typeof args.tray_open_label === 'string' && args.tray_open_label.trim()) {
     trayLabels.open = args.tray_open_label.trim();
@@ -841,18 +880,19 @@ async function handleOpenWebLogin() {
     } catch (_) {}
   };
 
+  const authSession = loginWindow.webContents.session;
   const pollTimer = setInterval(tryCaptureCookie, 1200);
   const cookieListener = (_ev, cookie, _cause, removed) => {
     if (!removed && cookie && cookie.name === 'auth-token' && cookie.domain.includes('twitch.tv')) {
       tryCaptureCookie();
     }
   };
-  loginWindow.webContents.session.cookies.on('changed', cookieListener);
+  authSession.cookies.on('changed', cookieListener);
 
   loginWindow.on('closed', () => {
     clearInterval(pollTimer);
     try {
-      loginWindow?.webContents?.session?.cookies?.removeListener('changed', cookieListener);
+      authSession.cookies.removeListener('changed', cookieListener);
     } catch (_) {}
     loginWindow = null;
   });
@@ -1745,7 +1785,8 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
       return {
         electron: process.versions.electron || '',
         chrome: process.versions.chrome || '',
-        compatVideoRender: Boolean(COMPAT_VIDEO_RENDER),
+        compatVideoRender: COMPAT_VIDEO_RENDER_MODE !== 'off',
+        compatVideoRenderMode: COMPAT_VIDEO_RENDER_MODE,
         gpuFeatures,
         gpuDevice: gpuInfo?.gpuDevice?.[0] || null,
         auxAttributes: gpuInfo?.auxAttributes || null,
@@ -1827,6 +1868,7 @@ app.on('second-instance', () => {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+    emitToWindow(mainWindow, 'app-left-tray', null);
   }
 });
 
@@ -1850,6 +1892,7 @@ app.on('window-all-closed', () => {
 });
 
 app.whenReady().then(async () => {
+  pruneStalePopoutIcons();
   // Serve `ui/` safely over `xtra://app/...`
   protocol.handle('xtra', (request) => {
     const parsed = new URL(request.url);

@@ -454,6 +454,7 @@ impl Storage {
         delta_ms: u64,
         delta_bytes: u64,
         proxy_name: Option<&str>,
+        game_name: Option<&str>,
     ) -> Result<()> {
         if delta_ms == 0 && delta_bytes == 0 {
             return Ok(());
@@ -466,11 +467,12 @@ impl Storage {
         let login = channel_login.to_lowercase();
 
         let conn = self.conn.lock();
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE stats_totals SET watch_time_ms = watch_time_ms + ?1, bandwidth_bytes = bandwidth_bytes + ?2 WHERE id = 1",
             params![delta_ms as i64, delta_bytes as i64],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO stats_streamers (channel_login, channel_name, watch_ms, bandwidth_bytes, main_proxy, last_seen_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(channel_login) DO UPDATE SET
@@ -481,28 +483,42 @@ impl Storage {
                last_seen_ms = excluded.last_seen_ms",
             params![login, channel_name, delta_ms as i64, delta_bytes as i64, proxy_name, now_ms],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO stats_daily (day_key, watch_ms, bandwidth_bytes) VALUES (?1, ?2, ?3)
              ON CONFLICT(day_key) DO UPDATE SET
                watch_ms = stats_daily.watch_ms + excluded.watch_ms,
                bandwidth_bytes = stats_daily.bandwidth_bytes + excluded.bandwidth_bytes",
             params![day_key, delta_ms as i64, delta_bytes as i64],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO stats_hourly (day_key, hour, watch_ms, bandwidth_bytes) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(day_key, hour) DO UPDATE SET
                watch_ms = stats_hourly.watch_ms + excluded.watch_ms,
                bandwidth_bytes = stats_hourly.bandwidth_bytes + excluded.bandwidth_bytes",
             params![day_key, hour, delta_ms as i64, delta_bytes as i64],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO stats_heatmap (weekday, hour, watch_ms) VALUES (?1, ?2, ?3)
              ON CONFLICT(weekday, hour) DO UPDATE SET watch_ms = stats_heatmap.watch_ms + excluded.watch_ms",
             params![weekday, hour, delta_ms as i64],
         )?;
 
+        if let Some(raw_game) = game_name {
+            let clean_game = raw_game.trim();
+            if !clean_game.is_empty() && delta_ms > 0 && !clean_game.eq_ignore_ascii_case("vod") {
+                tx.execute(
+                    "INSERT INTO stats_categories (game_name, watch_ms, last_seen_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(game_name) DO UPDATE SET
+                       watch_ms = stats_categories.watch_ms + excluded.watch_ms,
+                       last_seen_ms = excluded.last_seen_ms",
+                    params![clean_game, delta_ms as i64, now_ms],
+                )?;
+            }
+        }
+
         // Maintain continuous watch sessions (extend last session if < 5 min gap)
-        let last_sess: Option<(i64, i64)> = conn
+        let last_sess: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT id, end_ms FROM stats_sessions ORDER BY id DESC LIMIT 1",
                 [],
@@ -511,22 +527,23 @@ impl Storage {
             .ok();
         if let Some((sid, last_end)) = last_sess {
             if (now_ms - last_end).abs() <= 5 * 60 * 1000 {
-                let _ = conn.execute(
+                let _ = tx.execute(
                     "UPDATE stats_sessions SET end_ms = ?1, duration_ms = duration_ms + ?2, channel_login = ?3 WHERE id = ?4",
                     params![now_ms, delta_ms as i64, &login, sid],
                 );
             } else {
-                let _ = conn.execute(
+                let _ = tx.execute(
                     "INSERT INTO stats_sessions (start_ms, end_ms, duration_ms, channel_login) VALUES (?1, ?2, ?3, ?4)",
                     params![now_ms - delta_ms as i64, now_ms, delta_ms as i64, &login],
                 );
             }
         } else {
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "INSERT INTO stats_sessions (start_ms, end_ms, duration_ms, channel_login) VALUES (?1, ?2, ?3, ?4)",
                 params![now_ms - delta_ms as i64, now_ms, delta_ms as i64, &login],
             );
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -988,7 +1005,7 @@ mod tests {
         assert!(follows[0].2);
 
         st.record_stream_opened("kamet0", "Kamet0").unwrap();
-        st.record_watch_tick("kamet0", "Kamet0", 60_000, 45_000_000, Some("Swap+")).unwrap();
+        st.record_watch_tick("kamet0", "Kamet0", 60_000, 45_000_000, Some("Swap+"), Some("Just Chatting")).unwrap();
         st.record_ad_break(&AdBreakRecord {
             timestamp_ms: Utc::now().timestamp_millis(),
             channel_login: "kamet0".into(),
@@ -1009,5 +1026,7 @@ mod tests {
         assert_eq!(snap.totals.chat_messages_sent, 1);
         assert_eq!(snap.current_streak_days, 1);
         assert_eq!(snap.streamers[0].channel_login, "kamet0");
+        assert_eq!(snap.categories[0].game_name, "Just Chatting");
+        assert_eq!(snap.categories[0].watch_ms, 60_000);
     }
 }

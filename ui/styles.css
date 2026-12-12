@@ -11501,6 +11501,11 @@ html[data-theme="light"] .telem-spark-wrap {
   box-shadow: 0 0 7px rgba(var(--accent-rgb), 0.7);
   animation: none;
 }
+.nav-watch-dot.is-offline {
+  background: var(--muted);
+  box-shadow: none;
+  animation: none;
+}
 .nav-watch-avatars {
   display: inline-flex;
   align-items: center;

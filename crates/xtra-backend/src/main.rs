@@ -1417,7 +1417,9 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let reply_parent_msg_id = opt_str(&args, "reply_parent_msg_id");
             if let Some(ref handle) = *state.chat_handle.lock() {
                 handle.send_message(text, reply_parent_msg_id);
-                let _ = state.storage.record_chat_message_sent(&channel_login);
+                if state.config.read().ui.watch_stats_enabled {
+                    let _ = state.storage.record_chat_message_sent(&channel_login);
+                }
                 Ok(Value::Null)
             } else {
                 Err("Chat non connecté".into())
@@ -1463,7 +1465,9 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let reply_parent_msg_id = opt_str(&args, "reply_parent_msg_id");
             if let Some(handle) = state.popout_chats.lock().get(&session_id) {
                 handle.send_message(text, reply_parent_msg_id);
-                let _ = state.storage.record_chat_message_sent(&channel_login);
+                if state.config.read().ui.watch_stats_enabled {
+                    let _ = state.storage.record_chat_message_sent(&channel_login);
+                }
                 Ok(Value::Null)
             } else {
                 Err("Chat popout non connecté".into())
@@ -1645,31 +1649,47 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         "record_stream_opened" => {
             let login = req_str(&args, "login")?;
             let name = opt_str(&args, "name").unwrap_or_else(|| login.clone());
-            let _ = state.storage.record_stream_opened(&login, &name);
-            let mode = state.config.read().adblock_mode.short_label().to_string();
-            let _ = state
-                .storage
-                .append_log("INFO", "Lecteur", &format!("Ouverture de {login} ({mode})"));
+            let (stats_on, mode) = {
+                let cfg = state.config.read();
+                (cfg.ui.watch_stats_enabled, cfg.adblock_mode.short_label().to_string())
+            };
+            if stats_on {
+                let _ = state.storage.record_stream_opened(&login, &name);
+                let _ = state
+                    .storage
+                    .append_log("INFO", "Lecteur", &format!("Ouverture de {login} ({mode})"));
+            }
             Ok(Value::Null)
         }
 
         "record_watch_tick" => {
+            let (stats_on, mode) = {
+                let cfg = state.config.read();
+                (cfg.ui.watch_stats_enabled, cfg.adblock_mode.short_label().to_string())
+            };
+            if !stats_on {
+                return Ok(Value::Null);
+            }
             let login = req_str(&args, "login")?;
             let name = opt_str(&args, "name").unwrap_or_else(|| login.clone());
             let delta_ms = opt_u64(&args, "delta_ms").unwrap_or(0);
             let delta_bytes = opt_u64(&args, "delta_bytes").unwrap_or(0);
             let game_name = opt_str(&args, "game_name");
-            let mode = state.config.read().adblock_mode.short_label().to_string();
-            let _ = state
-                .storage
-                .record_watch_tick(&login, &name, delta_ms, delta_bytes, Some(&mode));
-            if let Some(g) = game_name.as_deref() {
-                let _ = state.storage.record_category_watch_ms(g, delta_ms);
-            }
+            let _ = state.storage.record_watch_tick(
+                &login,
+                &name,
+                delta_ms,
+                delta_bytes,
+                Some(&mode),
+                game_name.as_deref(),
+            );
             Ok(Value::Null)
         }
 
         "record_ad_break" => {
+            if !state.config.read().ui.watch_stats_enabled {
+                return Ok(Value::Null);
+            }
             let login = req_str(&args, "login")?;
             let duration_ms = opt_u64(&args, "duration_ms").unwrap_or(1000);
             let pubs_count = opt_u32(&args, "pubs_count").unwrap_or(1);
