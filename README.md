@@ -4,7 +4,15 @@ A fast, lightweight, feature-rich native Windows desktop client for Twitch, buil
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows)](https://github.com/razeNFR/XtraPlus-Desktop/releases)
 [![Release](https://img.shields.io/github/v/release/razeNFR/XtraPlus-Desktop?label=latest%20release&color=9146ff)](https://github.com/razeNFR/XtraPlus-Desktop/releases/latest)
+[![Android & TV](https://img.shields.io/badge/Android%20%26%20TV-XtraPlus-3DDC84?logo=android&logoColor=white)](https://github.com/razeNFR/XtraPlus)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+
+### XtraPlus Ecosystem
+
+| Platform | Repository | Description |
+|---|---|---|
+| 💻 **Windows (PC)** | [**XtraPlus Desktop**](https://github.com/razeNFR/XtraPlus-Desktop) *(current)* | Native Windows client (adblock, 1440p/4K, multi-stream, popout windows, full chat) |
+| 📱📺 **Android Mobile & TV** | [**XtraPlus**](https://github.com/razeNFR/XtraPlus) | Native Android phone, tablet & Android TV client |
 
 ---
 
