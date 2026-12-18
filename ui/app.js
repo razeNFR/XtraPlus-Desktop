@@ -1425,8 +1425,19 @@ function bindSettingsSearchBoxOnce() {
   });
 }
 
+function bindSettingsCloseOnce() {
+  const btn = $('btnSettingsClose');
+  if (!btn || btn._xtraBound) return;
+  btn._xtraBound = true;
+  btn.addEventListener('click', () => {
+    const hasStream = Boolean(state.activeStream || state.msActive || state.streamTabs?.length > 0);
+    navigate(hasStream ? 'watch' : 'dashboard');
+  });
+}
+
 function renderSettingsNav() {
   bindSettingsSearchBoxOnce();
+  bindSettingsCloseOnce();
   const hasQuery = Boolean(state.settingsSearch && state.settingsSearch.trim());
   const cats = [
     { id: 'general', label: t('set_cat_general'), icon: Icons.sliders(15), count: 3 },
@@ -2367,8 +2378,11 @@ function navigate(view) {
     }
   }
   if (view === 'watch' && state.inMiniPlayer) {
-    if (state.tabMiniPlayerTabId) undockTabFromMiniPlayer();
-    else undockFromMiniPlayer();
+    try {
+      if (state.tabMiniPlayerTabId) undockTabFromMiniPlayer();
+      else undockFromMiniPlayer();
+    } catch (_) {}
+    state.inMiniPlayer = false;
   }
 
   if (state.view === 'channel' && view !== 'channel') {
@@ -2692,8 +2706,10 @@ function undockFromMiniPlayer() {
   const video = $('mainVideo');
   const backup = $('backupVideo');
   const stage = $('videoStage');
-  stage.insertBefore(video, stage.firstChild);
-  if (backup) stage.insertBefore(backup, video.nextSibling);
+  if (stage && video) {
+    stage.insertBefore(video, stage.firstChild);
+    if (backup) stage.insertBefore(backup, video.nextSibling);
+  }
   const dock = $('miniPlayerDock');
   dock?.classList.add('hidden');
   dock?.classList.remove('audio-mode');
@@ -31715,8 +31731,8 @@ function activateStreamTab(tabId) {
     }
   } finally {
     state._navigatingFromTabSwitch = false;
+    showStreamTabStageFor(tabId);
   }
-  showStreamTabStageFor(tabId);
 }
 
 function replaceStreamTab(tabId, stream, { fastHandoff = false } = {}) {

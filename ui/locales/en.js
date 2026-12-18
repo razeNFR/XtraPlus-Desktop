@@ -725,6 +725,7 @@ export default {
   btn_restart_app: "Restart",
   toast_restart_required: "Restart XtraPlus Desktop to apply the video rendering mode",
   set_search_ph: "Search settings…",
+  settings_close: "Close",
   set_search_title: "Results for “{q}”",
   set_search_count: "{n} setting(s) found — click to jump directly",
   set_search_empty: "No settings match this search.",
