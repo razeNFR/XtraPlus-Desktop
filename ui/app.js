@@ -16418,6 +16418,10 @@ function applyChatVisualOptions() {
   document.documentElement.style.setProperty('--chat-font-size', `${fs}px`);
   document.documentElement.style.setProperty('--chat-emote-h', `${em}px`);
   document.documentElement.setAttribute('data-chat-density', cc.message_density || 'normal');
+  document.documentElement.setAttribute('data-kick-tint', cc.tint_kick !== false ? 'true' : 'false');
+  document.documentElement.setAttribute('data-twitch-tint', cc.tint_twitch !== false ? 'true' : 'false');
+  document.documentElement.setAttribute('data-kick-colorbar', cc.kick_color_bar !== false ? 'true' : 'false');
+  document.documentElement.setAttribute('data-kick-icon', cc.kick_icon !== false ? 'true' : 'false');
 }
 
 function isChatOverlayEffective() {
@@ -17391,6 +17395,13 @@ function renderMessageTextWithEmotes(msg) {
           continue;
         }
       }
+      if (msg.platform === 'kick') {
+        const km = part.match(/^\[emote:(\d+):([^\]]+)\]$/);
+        if (km) {
+          html += `<img class="chat-emote" src="https://files.kick.com/emotes/${km[1]}/fullsize" alt="${escapeHtml(km[2])}" title="${escapeHtml(km[2])}" loading="lazy" />`;
+          continue;
+        }
+      }
       const em = state.thirdPartyEmotes[part];
       const allowed =
         em &&
@@ -17847,6 +17858,7 @@ function renderChatMessageBatch(batch, opts = {}) {
       else if (isUserHl) cls += ' highlighted-user';
       else if (isCustomHl) cls += ' highlighted';
       if (m._deleted || m._modded) cls += ' deleted';
+      if (m.platform === 'kick') cls += ' msg-kick';
       row.className = cls;
       if (alt && cc.split_chat_color && cc.split_chat_color !== '#201c2e') {
         row.style.backgroundColor = cc.split_chat_color;
@@ -17912,8 +17924,17 @@ function renderChatMessageBatch(batch, opts = {}) {
           badgesHtml += `<span class="chat-badge ${escapeHtml(b)}">${escapeHtml(b)}</span>`;
         }
       }
+      if (m.platform === 'kick' && cc.show_kick_badges !== false && Array.isArray(m.badge_image_urls)) {
+        for (const url of m.badge_image_urls) {
+          if (!url) continue;
+          badgesHtml += `<img class="kick-badge-img" src="${escapeHtml(url)}" alt="" loading="lazy" />`;
+        }
+      }
+      const kickIconHtml = m.platform === 'kick' && cc.kick_icon !== false
+        ? `<span class="kick-src-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="12" height="12"><path fill="currentColor" fill-rule="evenodd" d="M11.571 4.714h1.715v5.143H11.57zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714Z"/></svg></span>`
+        : '';
       const [r, g, b] = resolveChatUserRgb(m, cc);
-      prefix += `<span class="chat-author-group${sharedSourceTipAttr ? ' is-shared-author' : ''}"${sharedSourceTipAttr}>${sharedSourceImgHtml}${badgesHtml}<span class="chat-user" style="color:rgb(${r},${g},${b})">${escapeHtml(m.sender_display)}</span></span><span class="chat-colon">:</span>`;
+      prefix += `<span class="chat-author-group${sharedSourceTipAttr ? ' is-shared-author' : ''}"${sharedSourceTipAttr}>${kickIconHtml}${sharedSourceImgHtml}${badgesHtml}<span class="chat-user" style="color:rgb(${r},${g},${b})">${escapeHtml(m.sender_display)}</span></span><span class="chat-colon">:</span>`;
       const delTag = m._deleted
         ? `<span class="chat-deleted-tag">${escapeHtml(t('chat_deleted_tag'))}</span>`
         : m._modded
@@ -18319,6 +18340,9 @@ function applyAllChatOptionsLive(changedKey = null) {
   if (changedKey === 'anonymous_mode' && state.chatChannelLogin) {
     chatConnectRpc(state.chatChannelLogin, state.chatChannelId || '');
   }
+  if (changedKey === 'kick_chat_enabled' && state.chatChannelLogin) {
+    chatConnectRpc(state.chatChannelLogin, state.chatChannelId || '');
+  }
 }
 
 function flushChatQueue() {
@@ -18397,6 +18421,11 @@ function renderChatSettingsDrawer(preserveScroll = true) {
     : state.chatAutoDelayMeasured
       ? `Auto: +${(state.chatAutoDelayMs / 1000).toFixed(1)}s`
       : t('vs_synced_live');
+  const kickMap = cc.kick_by_twitch && typeof cc.kick_by_twitch === 'object' ? cc.kick_by_twitch : {};
+  const kickCurLogin = (state.chatChannelLogin || '').toLowerCase();
+  const kickOverridesHtml = Object.entries(kickMap)
+    .map(([tw, k]) => `<span class="cs-tag">${escapeHtml(tw)} → ${escapeHtml(k)}<button type="button" data-cs-kick-rm="${escapeHtml(tw)}">×</button></span>`)
+    .join('');
 
   const displayBody = `
     <div class="cs-group">
@@ -18523,6 +18552,35 @@ function renderChatSettingsDrawer(preserveScroll = true) {
       ${toggleRow(Icons.smile(13), 'enable_7tv', escapeHtml(t('set_ch_7tv')), '', true)}
       ${toggleRow(Icons.smile(13), 'enable_bttv', escapeHtml(t('set_ch_bttv')), '', true)}
       ${toggleRow(Icons.smile(13), 'enable_ffz', escapeHtml(t('set_ch_ffz')), '', true)}
+    </div>
+    <div class="cs-group">
+      <div class="cs-row-col">
+        <div class="cs-row-main">
+          <span class="cs-row-ico">${Icons.chat(13)}</span>
+          <div class="cs-lbl">${escapeHtml(t('set_ch_sec_kick'))}</div>
+        </div>
+      </div>
+      ${toggleRow(Icons.chat(13), 'kick_chat_enabled', escapeHtml(t('set_ch_kick_chat_enabled')), escapeHtml(t('set_ch_kick_chat_enabled_desc')))}
+      ${toggleRow(Icons.award(13), 'show_kick_badges', escapeHtml(t('set_ch_kick_show_badges')), escapeHtml(t('set_ch_kick_show_badges_desc')), true)}
+      ${toggleRow(Icons.sun(13), 'tint_kick', escapeHtml(t('set_ch_kick_tint_kick')), escapeHtml(t('set_ch_kick_tint_kick_desc')), true)}
+      ${toggleRow(Icons.zap(13), 'tint_twitch', escapeHtml(t('set_ch_kick_tint_twitch')), escapeHtml(t('set_ch_kick_tint_twitch_desc')), true)}
+      ${toggleRow(Icons.menu(13), 'kick_color_bar', escapeHtml(t('set_ch_kick_color_bar')), escapeHtml(t('set_ch_kick_color_bar_desc')), true)}
+      ${toggleRow(Icons.star(13), 'kick_icon', escapeHtml(t('set_ch_kick_icon')), escapeHtml(t('set_ch_kick_icon_desc')), true)}
+      <div class="cs-row-col">
+        <div class="cs-lbl">${escapeHtml(t('set_ch_kick_channel'))}</div>
+        <div class="cs-sub">${escapeHtml(t('set_ch_kick_channel_desc'))}</div>
+        <form class="inline-form" id="csKickChannelForm">
+          <input id="csKickChannelInput" class="cs-input" value="${escapeHtml(kickMap[kickCurLogin] || '')}" placeholder="${escapeHtml(kickCurLogin)}" autocomplete="off" spellcheck="false" />
+          <button type="submit" id="csKickChannelSave" class="btn secondary small">${escapeHtml(t('set_ch_kick_save'))}</button>
+        </form>
+      </div>
+      <div class="cs-row-col">
+        <div class="cs-lbl">${escapeHtml(t('set_ch_kick_overrides'))}</div>
+        <div class="cs-tag-list">${kickOverridesHtml || '<span class="cs-sub">—</span>'}</div>
+      </div>
+      <div class="cs-row">
+        <button type="button" id="csKickReconnect" class="btn secondary small">${escapeHtml(t('set_ch_kick_reconnect'))}</button>
+      </div>
     </div>`;
 
   const filtersBody = `
@@ -18701,6 +18759,34 @@ function renderChatSettingsDrawer(preserveScroll = true) {
       rerenderChatMessagesInPlace();
       renderChatSettingsDrawer(true);
     };
+  });
+  $('csKickChannelForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const clean = ($('csKickChannelInput')?.value || '').trim().toLowerCase().replace(/^@/, '').replace(/^https?:\/\/(www\.)?kick\.com\//, '').split('/')[0];
+    cc.kick_by_twitch = cc.kick_by_twitch && typeof cc.kick_by_twitch === 'object' ? cc.kick_by_twitch : {};
+    if (kickCurLogin) {
+      if (!clean || clean === kickCurLogin) delete cc.kick_by_twitch[kickCurLogin];
+      else cc.kick_by_twitch[kickCurLogin] = clean;
+    }
+    await persistConfig();
+    if (state.chatChannelLogin) chatConnectRpc(state.chatChannelLogin, state.chatChannelId || '');
+    renderChatSettingsDrawer(true);
+  });
+  drawer.querySelectorAll('[data-cs-kick-rm]').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const tw = btn.dataset.csKickRm;
+      if (cc.kick_by_twitch) delete cc.kick_by_twitch[tw];
+      await persistConfig();
+      if (state.chatChannelLogin) chatConnectRpc(state.chatChannelLogin, state.chatChannelId || '');
+      renderChatSettingsDrawer(true);
+    };
+  });
+  $('csKickReconnect')?.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    try { await invoke('kick_reconnect'); } catch (_) {}
+    showToast(t('set_ch_kick_reconnected'));
   });
 }
 
@@ -20010,6 +20096,14 @@ function buildSettingsSearchIndex() {
     { key: 'ch_ts', cat: 'chat', sub: 'display', title: t('set_ch_ts'), desc: t('set_ch_ts_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_roles', cat: 'chat', sub: 'display', title: t('set_ch_roles'), desc: t('set_ch_mentions'), crumb: crumb('chat', 'set_sub_chat_display') },
     { key: 'ch_mentions', cat: 'chat', sub: 'display', title: t('set_ch_mentions'), desc: t('set_ch_mentions_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_enabled', cat: 'chat', sub: 'display', title: t('set_ch_sec_kick'), desc: t('set_ch_kick_chat_enabled_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_enabled', cat: 'chat', sub: 'display', title: t('set_ch_kick_chat_enabled'), desc: t('set_ch_kick_chat_enabled_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_badges', cat: 'chat', sub: 'display', title: t('set_ch_kick_show_badges'), desc: t('set_ch_kick_show_badges_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_tint_kick', cat: 'chat', sub: 'display', title: t('set_ch_kick_tint_kick'), desc: t('set_ch_kick_tint_kick_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_tint_twitch', cat: 'chat', sub: 'display', title: t('set_ch_kick_tint_twitch'), desc: t('set_ch_kick_tint_twitch_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_color_bar', cat: 'chat', sub: 'display', title: t('set_ch_kick_color_bar'), desc: t('set_ch_kick_color_bar_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_icon', cat: 'chat', sub: 'display', title: t('set_ch_kick_icon'), desc: t('set_ch_kick_icon_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
+    { key: 'ch_kick_channel', cat: 'chat', sub: 'display', title: t('set_ch_kick_channel'), desc: t('set_ch_kick_channel_desc'), crumb: crumb('chat', 'set_sub_chat_display') },
     // Chat - Behavior
     { key: 'ch_delay', cat: 'chat', sub: 'behavior', title: t('set_ch_delay'), desc: t('set_ch_delay_desc'), crumb: crumb('chat', 'set_sub_chat_behavior') },
     { key: 'ch_hover_pause', cat: 'chat', sub: 'behavior', title: t('cs_hover_pause'), desc: t('cs_hover_pause_sub'), crumb: crumb('chat', 'set_sub_chat_behavior') },
@@ -21602,6 +21696,11 @@ function renderSettingsPane() {
       (arr || [])
         .map((item) => `<span class="cs-tag">${escapeHtml(item)}<button type="button" data-set-cs-rm="${kind}" data-val="${escapeHtml(item)}">×</button></span>`)
         .join('');
+    const kickMapSet = c.chat.kick_by_twitch && typeof c.chat.kick_by_twitch === 'object' ? c.chat.kick_by_twitch : {};
+    const kickCurSet = (state.chatChannelLogin || '').toLowerCase();
+    const kickOverridesSetHtml = Object.entries(kickMapSet)
+      .map(([tw, k]) => `<span class="cs-tag">${escapeHtml(tw)} → ${escapeHtml(k)}<button type="button" data-set-kick-rm="${escapeHtml(tw)}">×</button></span>`)
+      .join('');
 
     let bodyHtml = '';
     if (sub === 'display') {
@@ -21680,6 +21779,21 @@ function renderSettingsPane() {
         ${settingRow(Icons.chat(15), '', escapeHtml(t('set_ch_overlay_input')), escapeHtml(t('set_ch_overlay_input_desc')), `<button class="switch ${c.chat.overlay_show_input !== false ? 'on' : ''}" data-ct="overlay_show_input"></button>`, 'ch_overlay_input')}
         ${settingRow(Icons.bookmark(15), 'tone-purple', escapeHtml(t('set_ch_overlay_per_ch')), escapeHtml(t('set_ch_overlay_per_ch_desc')), `<button class="switch ${c.chat.overlay_per_channel ? 'on' : ''}" data-ct="overlay_per_channel"></button>`, 'ch_overlay_per_ch')}
         ${settingRow(Icons.refresh(15), '', escapeHtml(t('cov_reset_pos')), escapeHtml(t('set_ch_overlay_reset_desc')), `<button type="button" id="btnSetChatOvReset" class="btn secondary small">${escapeHtml(t('cov_reset_pos'))}</button>`, 'ch_overlay_reset')}
+      </div>
+      <div class="settings-group">
+        ${settingsGroupHead(Icons.chat(14), escapeHtml(t('set_ch_sec_kick')))}
+        ${settingRow(Icons.chat(15), 'tone-green', escapeHtml(t('set_ch_kick_chat_enabled')), escapeHtml(t('set_ch_kick_chat_enabled_desc')), `<button class="switch ${c.chat.kick_chat_enabled ? 'on' : ''}" data-ct="kick_chat_enabled"></button>`, 'ch_kick_enabled')}
+        ${settingRow(Icons.award(15), 'tone-amber', escapeHtml(t('set_ch_kick_show_badges')), escapeHtml(t('set_ch_kick_show_badges_desc')), `<button class="switch ${c.chat.show_kick_badges !== false ? 'on' : ''}" data-ct="show_kick_badges"></button>`, 'ch_kick_badges')}
+        ${settingRow(Icons.sun(15), 'tone-green', escapeHtml(t('set_ch_kick_tint_kick')), escapeHtml(t('set_ch_kick_tint_kick_desc')), `<button class="switch ${c.chat.tint_kick !== false ? 'on' : ''}" data-ct="tint_kick"></button>`, 'ch_kick_tint_kick')}
+        ${settingRow(Icons.zap(15), 'tone-purple', escapeHtml(t('set_ch_kick_tint_twitch')), escapeHtml(t('set_ch_kick_tint_twitch_desc')), `<button class="switch ${c.chat.tint_twitch !== false ? 'on' : ''}" data-ct="tint_twitch"></button>`, 'ch_kick_tint_twitch')}
+        ${settingRow(Icons.menu(15), 'tone-accent', escapeHtml(t('set_ch_kick_color_bar')), escapeHtml(t('set_ch_kick_color_bar_desc')), `<button class="switch ${c.chat.kick_color_bar !== false ? 'on' : ''}" data-ct="kick_color_bar"></button>`, 'ch_kick_color_bar')}
+        ${settingRow(Icons.star(15), 'tone-pink', escapeHtml(t('set_ch_kick_icon')), escapeHtml(t('set_ch_kick_icon_desc')), `<button class="switch ${c.chat.kick_icon !== false ? 'on' : ''}" data-ct="kick_icon"></button>`, 'ch_kick_icon')}
+        ${settingRow(Icons.chat(15), 'tone-green', escapeHtml(t('set_ch_kick_channel')), escapeHtml(t('set_ch_kick_channel_desc')), `<div class="toolbar-group"><input id="setKickChannelInput" class="cs-input" value="${escapeHtml(kickMapSet[kickCurSet] || '')}" placeholder="${escapeHtml(kickCurSet)}" autocomplete="off" spellcheck="false" style="width:160px" /><button type="button" id="setKickChannelSave" class="btn secondary small">${escapeHtml(t('set_ch_kick_save'))}</button></div>`, 'ch_kick_channel')}
+        <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px">
+          <div class="setting-label">${escapeHtml(t('set_ch_kick_overrides'))}</div>
+          <div class="cs-tag-list">${kickOverridesSetHtml || '<span class="cs-sub">—</span>'}</div>
+        </div>
+        ${settingRow(Icons.refresh(15), '', escapeHtml(t('set_ch_kick_reconnect')), '', `<button type="button" id="setKickReconnect" class="btn secondary small">${escapeHtml(t('set_ch_kick_reconnect'))}</button>`, 'ch_kick_reconnect')}
       </div>`;
     } else if (sub === 'behavior') {
       bodyHtml = `<div class="settings-group">
@@ -21840,6 +21954,31 @@ function renderSettingsPane() {
         await persistConfig();
         applyAllChatOptionsLive(k);
       };
+    });
+    $('setKickChannelSave')?.addEventListener('click', async () => {
+      const clean = ($('setKickChannelInput')?.value || '').trim().toLowerCase().replace(/^@/, '').replace(/^https?:\/\/(www\.)?kick\.com\//, '').split('/')[0];
+      c.chat.kick_by_twitch = c.chat.kick_by_twitch && typeof c.chat.kick_by_twitch === 'object' ? c.chat.kick_by_twitch : {};
+      if (kickCurSet) {
+        if (!clean || clean === kickCurSet) delete c.chat.kick_by_twitch[kickCurSet];
+        else c.chat.kick_by_twitch[kickCurSet] = clean;
+      }
+      await persistConfig();
+      if (state.chatChannelLogin) chatConnectRpc(state.chatChannelLogin, state.chatChannelId || '');
+      renderSettingsPane();
+    });
+    pane.querySelectorAll('[data-set-kick-rm]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const tw = btn.dataset.setKickRm;
+        if (c.chat.kick_by_twitch) delete c.chat.kick_by_twitch[tw];
+        await persistConfig();
+        if (state.chatChannelLogin) chatConnectRpc(state.chatChannelLogin, state.chatChannelId || '');
+        renderSettingsPane();
+      };
+    });
+    $('setKickReconnect')?.addEventListener('click', async () => {
+      try { await invoke('kick_reconnect'); } catch (_) {}
+      showToast(t('set_ch_kick_reconnected'));
     });
     pane.querySelectorAll('[data-set-cs-rm]').forEach((btn) => {
       btn.onclick = async (e) => {

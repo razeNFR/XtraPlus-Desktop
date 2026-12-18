@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +512,22 @@ pub struct ChatConfig {
     /// Remember overlay position, size and anchor separately per channel
     #[serde(default)]
     pub overlay_per_channel: bool,
+    /// Merge the matching Kick channel's live chat into the Twitch chat feed (Kick-host direction)
+    #[serde(default)]
+    pub kick_chat_enabled: bool,
+    /// Per-Twitch-login Kick slug overrides (login -> kick slug); channels without an entry use their own login as the Kick slug
+    #[serde(default)]
+    pub kick_by_twitch: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub show_kick_badges: bool,
+    #[serde(default = "default_true")]
+    pub tint_kick: bool,
+    #[serde(default = "default_true")]
+    pub tint_twitch: bool,
+    #[serde(default = "default_true")]
+    pub kick_color_bar: bool,
+    #[serde(default = "default_true")]
+    pub kick_icon: bool,
 }
 
 fn default_chat_overlay_opacity() -> f32 {
@@ -617,6 +634,13 @@ impl Default for ChatConfig {
             overlay_bg_color: String::new(),
             overlay_font_size: 0.0,
             overlay_per_channel: false,
+            kick_chat_enabled: false,
+            kick_by_twitch: HashMap::new(),
+            show_kick_badges: true,
+            tint_kick: true,
+            tint_twitch: true,
+            kick_color_bar: true,
+            kick_icon: true,
         }
     }
 }

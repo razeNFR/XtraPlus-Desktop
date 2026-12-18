@@ -22,8 +22,8 @@ use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::EnvFilter;
 
 use xtra_chat::{
-    fetch_third_party_emotes, fetch_twitch_badges, fetch_twitch_cheermotes, spawn_chat_session,
-    ChatEvent, ChatHandle,
+    fetch_third_party_emotes, fetch_twitch_badges, fetch_twitch_cheermotes, resolve_kick_channel,
+    spawn_chat_session, spawn_kick_chat_session, ChatEvent, ChatHandle,
 };
 use xtra_core::*;
 use xtra_hls_proxy::HlsProxyServer;
@@ -47,6 +47,9 @@ struct AppState {
     proxy: HlsProxyServer,
     chat_handle: Mutex<Option<ChatHandle>>,
     popout_chats: Mutex<HashMap<String, ChatHandle>>,
+    kick_chat_handle: Mutex<Option<ChatHandle>>,
+    popout_kick_chats: Mutex<HashMap<String, ChatHandle>>,
+    active_chat_login: Mutex<String>,
     sysmon: Mutex<sysmon::SysMonitor>,
     discord_rpc: discord_rpc::DiscordRpcManager,
     vod_recovery_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
@@ -296,6 +299,79 @@ fn resolve_chat_auth(
         );
     }
     (None, None, Some(acc.user_id.clone()), Some(acc.login.clone()))
+}
+
+fn kick_slug_for(cfg: &AppConfig, twitch_login: &str) -> Option<String> {
+    if !cfg.chat.kick_chat_enabled {
+        return None;
+    }
+    let login = twitch_login.to_lowercase();
+    let slug = cfg
+        .chat
+        .kick_by_twitch
+        .get(&login)
+        .cloned()
+        .unwrap_or(login)
+        .to_lowercase();
+    if !(2..=40).contains(&slug.len())
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        eprintln!("[kick] slug INVALID twitch_login={twitch_login} slug={slug}");
+        return None;
+    }
+    Some(slug)
+}
+
+/// Resolves the Kick channel for a Twitch login: `(slug, chat_id, user_id)`.
+async fn resolve_kick_for(cfg: &AppConfig, twitch_login: &str) -> Option<(String, String, String)> {
+    let slug = kick_slug_for(cfg, twitch_login)?;
+    let (chat_id, user_id) = match tokio::time::timeout(
+        Duration::from_secs(20),
+        resolve_kick_channel(&slug),
+    )
+    .await
+    {
+        Err(_elapsed) => {
+            eprintln!("[kick] resolve TIMEOUT slug={slug}");
+            return None;
+        }
+        Ok(None) => {
+            eprintln!("[kick] resolve NONE slug={slug}");
+            return None;
+        }
+        Ok(Some((chat_id, user_id))) => {
+            (chat_id, user_id)
+        }
+    };
+    Some((slug, chat_id, user_id))
+}
+
+fn spawn_kick_session(
+    resolved: (String, String, String),
+    event_tx: mpsc::UnboundedSender<ChatEvent>,
+) -> ChatHandle {
+    let (slug, chat_id, _user_id) = resolved;
+    spawn_kick_chat_session(slug, chat_id, event_tx)
+}
+
+/// Resolves and spawns the main Kick chat session, storing its handle.
+/// Returns the connected Kick slug, or `None` when Kick is disabled,
+/// the slug is invalid, or the channel cannot be resolved.
+async fn spawn_kick(
+    state: &Arc<AppState>,
+    twitch_login: &str,
+    event_tx: mpsc::UnboundedSender<ChatEvent>,
+) -> Option<String> {
+    let cfg = state.config.read().clone();
+    let resolved = resolve_kick_for(&cfg, twitch_login).await?;
+    let slug = resolved.0.clone();
+    let handle = spawn_kick_session(resolved, event_tx);
+    if let Some(old) = state.kick_chat_handle.lock().replace(handle) {
+        old.disconnect();
+    }
+    Some(slug)
 }
 
 fn log_emotes_loaded_summary(channel_login: &str, emotes: &std::collections::HashMap<String, xtra_chat::ThirdPartyEmote>) {
@@ -768,12 +844,14 @@ async fn dispatch_command(
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
             let (tok, cid, uid, _) = resolve_chat_auth(&cfg, &accounts, true);
+            let kick_user_id = resolve_kick_for(&cfg, &channel_login).await.map(|r| r.2);
             let emotes = xtra_chat::fetch_third_party_emotes(
                 &channel_id,
                 &channel_login,
                 tok.as_deref(),
                 cid.as_deref(),
                 uid.as_deref(),
+                kick_user_id.as_deref(),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -1358,6 +1436,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
             let (tok, cid, uid, _) = resolve_chat_auth(&cfg, &accounts, false);
+            let kick_user_id = resolve_kick_for(&cfg, &channel_login).await.map(|r| r.2);
             let (badges_res, emotes_res, cheermotes_res) = tokio::join!(
                 fetch_twitch_badges(&channel_login),
                 fetch_third_party_emotes(
@@ -1366,6 +1445,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
                     tok.as_deref(),
                     cid.as_deref(),
                     uid.as_deref(),
+                    kick_user_id.as_deref(),
                 ),
                 fetch_twitch_cheermotes(&channel_login),
             );
@@ -1398,22 +1478,41 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         "connect_chat" => {
             let channel_login = req_str(&args, "channel_login")?;
             let channel_id = opt_str(&args, "channel_id").unwrap_or_default();
+            *state.active_chat_login.lock() = channel_login.clone();
             if let Some(old) = state.chat_handle.lock().take() {
+                old.disconnect();
+            }
+            if let Some(old) = state.kick_chat_handle.lock().take() {
                 old.disconnect();
             }
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
             let (tok, cid, uid, nick) = resolve_chat_auth(&cfg, &accounts, true);
+            let kick_resolved = resolve_kick_for(&cfg, &channel_login).await;
+            let kick_user_id = kick_resolved.as_ref().map(|r| r.2.clone());
 
             let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
             let ch_log = channel_login.clone();
-            let handle = spawn_chat_session(channel_login, channel_id, tok, cid, uid, nick, tx);
+            let handle = spawn_chat_session(
+                channel_login,
+                channel_id,
+                tok,
+                cid,
+                uid,
+                nick,
+                tx.clone(),
+                kick_user_id,
+            );
             *state.chat_handle.lock() = Some(handle);
+            if let Some(resolved) = kick_resolved {
+                let kick_handle = spawn_kick_session(resolved, tx);
+                *state.kick_chat_handle.lock() = Some(kick_handle);
+            }
 
             let st = state.clone();
             tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
-                    if let ChatEvent::EmotesLoaded(ref ems) = ev {
+                    if let ChatEvent::EmotesLoaded(ems) = &ev {
                         log_emotes_loaded_summary(&ch_log, ems);
                     }
                     st.emit_to("main", "chat-event", &ev);
@@ -1441,6 +1540,10 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             if let Some(old) = state.chat_handle.lock().take() {
                 old.disconnect();
             }
+            if let Some(old) = state.kick_chat_handle.lock().take() {
+                old.disconnect();
+            }
+            state.active_chat_login.lock().clear();
             Ok(Value::Null)
         }
 
@@ -1451,13 +1554,34 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             if let Some(old) = state.popout_chats.lock().remove(&session_id) {
                 old.disconnect();
             }
+            if let Some(old) = state.popout_kick_chats.lock().remove(&session_id) {
+                old.disconnect();
+            }
             let accounts = state.storage.list_accounts().unwrap_or_default();
             let cfg = state.config.read().clone();
             let (tok, cid, uid, nick) = resolve_chat_auth(&cfg, &accounts, true);
+            let kick_resolved = resolve_kick_for(&cfg, &channel_login).await;
+            let kick_user_id = kick_resolved.as_ref().map(|r| r.2.clone());
 
             let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
-            let handle = spawn_chat_session(channel_login, channel_id, tok, cid, uid, nick, tx);
+            let handle = spawn_chat_session(
+                channel_login,
+                channel_id,
+                tok,
+                cid,
+                uid,
+                nick,
+                tx.clone(),
+                kick_user_id,
+            );
             state.popout_chats.lock().insert(session_id.clone(), handle);
+            if let Some(resolved) = kick_resolved {
+                let kick_handle = spawn_kick_session(resolved, tx);
+                state
+                    .popout_kick_chats
+                    .lock()
+                    .insert(session_id.clone(), kick_handle);
+            }
 
             let st = state.clone();
             let target = format!("popout:{session_id}");
@@ -1490,7 +1614,29 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             if let Some(old) = state.popout_chats.lock().remove(&session_id) {
                 old.disconnect();
             }
+            if let Some(old) = state.popout_kick_chats.lock().remove(&session_id) {
+                old.disconnect();
+            }
             Ok(Value::Null)
+        }
+
+        "kick_reconnect" => {
+            if let Some(old) = state.kick_chat_handle.lock().take() {
+                old.disconnect();
+            }
+            let login = state.active_chat_login.lock().clone();
+            if login.is_empty() {
+                return Ok(json!({ "slug": null }));
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel::<ChatEvent>();
+            let st = state.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    st.emit_to("main", "chat-event", &ev);
+                }
+            });
+            let slug = spawn_kick(&state, &login, tx).await;
+            Ok(json!({ "slug": slug }))
         }
 
         "toggle_follow" => {
@@ -2147,6 +2293,9 @@ async fn main() {
         proxy,
         chat_handle: Mutex::new(None),
         popout_chats: Mutex::new(HashMap::new()),
+        kick_chat_handle: Mutex::new(None),
+        popout_kick_chats: Mutex::new(HashMap::new()),
+        active_chat_login: Mutex::new(String::new()),
         sysmon: Mutex::new(sysmon::SysMonitor::new(parent_pid)),
         discord_rpc: discord_rpc::DiscordRpcManager::start(),
         vod_recovery_cancel: Mutex::new(None),

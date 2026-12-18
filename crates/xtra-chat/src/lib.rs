@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -80,6 +80,10 @@ pub struct UserStateInfo {
     pub display_name: Option<String>,
 }
 
+fn default_platform() -> String {
+    "twitch".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -128,6 +132,12 @@ pub struct ChatMessage {
     #[serde(default)]
     pub is_historical: bool,
     pub repeat_count: u32,
+    /// Origin platform: "twitch" (Twitch IRC/Robotty) or "kick" (Kick Pusher/history merged feed)
+    #[serde(default = "default_platform")]
+    pub platform: String,
+    /// Kick `badges_v2` image URLs in `sort_order` order (empty for Twitch messages)
+    #[serde(default)]
+    pub badge_image_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +229,7 @@ pub fn spawn_chat_session(
     user_id: Option<String>,
     nick: Option<String>,
     event_tx: mpsc::UnboundedSender<ChatEvent>,
+    kick_user_id: Option<String>,
 ) -> ChatHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ChatCommand>();
     let ch = channel_login.trim().to_lowercase();
@@ -232,6 +243,7 @@ pub fn spawn_chat_session(
         let tok_em = oauth_token.clone();
         let client_id_em = client_id.clone();
         let uid_em = user_id.clone();
+        let kick_uid_em = kick_user_id.clone();
         let tx = event_tx.clone();
         bg_tasks.push(tokio::spawn(async move {
             if let Ok(emotes) = fetch_third_party_emotes(
@@ -240,6 +252,7 @@ pub fn spawn_chat_session(
                 tok_em.as_deref(),
                 client_id_em.as_deref(),
                 uid_em.as_deref(),
+                kick_uid_em.as_deref(),
             )
             .await
             {
@@ -387,6 +400,8 @@ pub fn spawn_chat_session(
                                         source_room_id: None,
                                         is_historical: false,
                                         repeat_count: 1,
+                                        platform: "twitch".into(),
+                                        badge_image_urls: Vec::new(),
                                     }));
                                     continue;
                                 }
@@ -488,6 +503,951 @@ pub fn spawn_chat_session(
         cmd_tx,
         bg_tasks: std::sync::Mutex::new(bg_tasks),
     }
+}
+
+// ── Kick merged chat (Twitch-host direction) ───────────────────────────────
+// Port of the kick_twitch extension's Kick transport (kick-realtime.js +
+// kick-pusher.js): history seed, then a Pusher live feed plus a 5s history
+// poll reconciler, deduped by message id. Kick is read-only in this feed;
+// sending stays on the Twitch IRC session.
+
+const KICK_PUSHER_FALLBACK_KEY: &str = "34bf7a0ff419a2a775b9";
+const KICK_PUSHER_FALLBACK_CLUSTER: &str = "us2";
+const KICK_PUSHER_CONFIG_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const KICK_SEEN_CAP: usize = 4000;
+
+fn kick_json_id(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+const KICK_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn kick_apply_browser_headers(rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    rb.header("User-Agent", KICK_USER_AGENT)
+        .header("Origin", "https://kick.com")
+        .header("Referer", "https://kick.com/")
+        .header("Accept", "application/json")
+}
+
+fn kick_body_snippet(body: &str) -> &str {
+    match body.char_indices().nth(200) {
+        Some((i, _)) => &body[..i],
+        None => body,
+    }
+}
+
+/// Fetches JSON from a Kick URL via the system `curl` (OpenSSL fingerprint):
+/// Kick's edge blocks reqwest's TLS/HTTP fingerprints (403) regardless of
+/// headers/TLS backend, while curl passes. No shell — argv array only.
+async fn kick_curl_json(
+    method: &str,
+    url: &str,
+    body: Option<&serde_json::Value>,
+    what: &str,
+) -> Option<serde_json::Value> {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+    {
+        eprintln!("[kick] {what} {method} {url}: refused, URL contains forbidden characters");
+        return None;
+    }
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "--compressed".into(),
+        "-m".into(),
+        "15".into(),
+        "-A".into(),
+        KICK_USER_AGENT.into(),
+        "-H".into(),
+        "Origin: https://kick.com".into(),
+        "-H".into(),
+        "Referer: https://kick.com/".into(),
+        "-H".into(),
+        "Accept: application/json".into(),
+    ];
+    if method.eq_ignore_ascii_case("POST") {
+        args.push("-X".into());
+        args.push("POST".into());
+        args.push("-H".into());
+        args.push("Content-Type: application/json".into());
+        if let Some(b) = body {
+            args.push("--data".into());
+            args.push(b.to_string());
+        }
+    }
+    args.push("-w".into());
+    args.push("\n__KICK_HTTP_STATUS__:%{http_code}".into());
+    args.push(url.to_string());
+
+    let output =
+        match tokio::task::spawn_blocking(move || {
+            match std::process::Command::new("curl.exe").args(&args).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::process::Command::new("curl").args(&args).output()
+                }
+                other => other,
+            }
+        })
+        .await
+        {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                eprintln!("[kick] {what} {method} {url} curl spawn error: {e}");
+                return None;
+            }
+            Err(e) => {
+                eprintln!("[kick] {what} {method} {url} curl task error: {e}");
+                return None;
+            }
+        };
+    if !output.status.success() {
+        let err_text = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "[kick] {what} {method} {url} curl exit {}: {}",
+            output.status,
+            kick_body_snippet(err_text.trim())
+        );
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    const MARKER: &str = "\n__KICK_HTTP_STATUS__:";
+    let Some(idx) = stdout.rfind(MARKER) else {
+        eprintln!(
+            "[kick] {what} {method} {url} curl output missing status marker: {}",
+            kick_body_snippet(&stdout)
+        );
+        return None;
+    };
+    let body_text = &stdout[..idx];
+    let status_text = stdout[idx + MARKER.len()..].trim();
+    let status: u32 = match status_text.parse() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[kick] {what} {method} {url} bad status marker {status_text:?}: {e}");
+            return None;
+        }
+    };
+    if !(200..300).contains(&status) {
+        eprintln!(
+            "[kick] {what} {method} {url} HTTP {status}: {}",
+            kick_body_snippet(body_text)
+        );
+        return None;
+    }
+    match serde_json::from_str(body_text) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!(
+                "[kick] {what} {method} {url} JSON parse error (HTTP {status}): {e}: {}",
+                kick_body_snippet(body_text)
+            );
+            None
+        }
+    }
+}
+
+/// Kick GET: curl first (passes Kick's fingerprint checks), reqwest fallback.
+async fn kick_get_json(url: &str, what: &str) -> Option<serde_json::Value> {
+    if let Some(v) = kick_curl_json("GET", url, None, what).await {
+        return Some(v);
+    }
+    kick_reqwest_get_json(url, what).await
+}
+
+/// Sends a browser-headed Kick GET and parses JSON, logging `[kick]`
+/// diagnostics (status/error + body snippet) on any failure.
+async fn kick_reqwest_get_json(url: &str, what: &str) -> Option<serde_json::Value> {
+    let resp = match kick_apply_browser_headers(kick_http().get(url))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[kick] {what} GET {url} send error: {e}");
+            return None;
+        }
+    };
+    let status = resp.status();
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[kick] {what} GET {url} body read error (HTTP {status}): {e}");
+            return None;
+        }
+    };
+    if !status.is_success() {
+        eprintln!(
+            "[kick] {what} GET {url} HTTP {status}: {}",
+            kick_body_snippet(&text)
+        );
+        return None;
+    }
+    match serde_json::from_str(&text) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!(
+                "[kick] {what} GET {url} JSON parse error (HTTP {status}): {e}: {}",
+                kick_body_snippet(&text)
+            );
+            None
+        }
+    }
+}
+
+/// Resolves a Kick slug to `(chat_id, user_id)` via `GET kick.com/api/v2/channels/<slug>`
+/// (`chatroom.id`/`chat_id` + `user_id`/`user.id`). Returns `None` on any failure.
+pub async fn resolve_kick_channel(slug: &str) -> Option<(String, String)> {
+    let slug = slug.trim().to_lowercase();
+    if slug.is_empty() {
+        return None;
+    }
+    let url = format!("https://kick.com/api/v2/channels/{slug}");
+    let json = kick_get_json(&url, "resolve_kick_channel").await?;
+    let channel = if json["data"]["id"].is_null() {
+        &json
+    } else {
+        &json["data"]
+    };
+    let chatroom = if channel["chatroom"].is_null() {
+        json["chatroom"].clone()
+    } else {
+        channel["chatroom"].clone()
+    };
+    let chat_id = kick_json_id(&chatroom["id"])
+        .or_else(|| kick_json_id(&chatroom["chat_id"]));
+    let Some(chat_id) = chat_id else {
+        eprintln!(
+            "[kick] resolve_kick_channel {slug}: no chatroom.id/chat_id in response: {}",
+            kick_body_snippet(&json.to_string())
+        );
+        return None;
+    };
+    let user_id = kick_json_id(&channel["user_id"])
+        .or_else(|| kick_json_id(&channel["user"]["id"]))
+        .unwrap_or_default();
+    Some((chat_id, user_id))
+}
+
+/// Fetches the newest Kick history page (`data.messages`, newest-first on the wire).
+async fn fetch_kick_history_page(chat_id: &str) -> Option<Vec<serde_json::Value>> {
+    let url = format!("https://web.kick.com/api/v1/chat/{chat_id}/history");
+    let json = kick_get_json(&url, "fetch_kick_history_page").await?;
+    let list = json["data"]["messages"]
+        .as_array()
+        .or_else(|| json["messages"].as_array());
+    let Some(list) = list else {
+        eprintln!(
+            "[kick] fetch_kick_history_page {chat_id}: no messages array in response: {}",
+            kick_body_snippet(&json.to_string())
+        );
+        return None;
+    };
+    Some(list.clone())
+}
+
+fn kick_badge_label(kind: &str) -> Option<&'static str> {
+    match kind.trim().to_lowercase().as_str() {
+        "broadcaster" => Some("HOST"),
+        "moderator" => Some("MOD"),
+        "vip" => Some("VIP"),
+        "verified" => Some("VERIFIED"),
+        "subscriber" => Some("SUB"),
+        "founder" => Some("FOUNDER"),
+        "staff" => Some("STAFF"),
+        "og" => Some("OG"),
+        _ => None,
+    }
+}
+
+fn kick_timestamp_ms(raw: &serde_json::Value) -> i64 {
+    let Some(s) = raw["created_at"].as_str() else {
+        return Utc::now().timestamp_millis();
+    };
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(s) {
+        return d.timestamp_millis();
+    }
+    if let Ok(n) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return n.and_utc().timestamp_millis();
+    }
+    Utc::now().timestamp_millis()
+}
+
+/// Normalizes one raw Kick message (history item or Pusher `ChatMessageEvent`
+/// payload — same object shape) into a `ChatMessage` with `platform == "kick"`.
+/// `[emote:id:name]` tokens in `content` are preserved verbatim for the renderer.
+pub(crate) fn parse_kick_message(raw: serde_json::Value) -> Option<ChatMessage> {
+    let sender = raw.get("sender").filter(|v| v.is_object())?;
+    let id = kick_json_id(&raw["id"])?;
+    let username = sender["username"].as_str().unwrap_or("").trim();
+    let sender_display = if username.is_empty() {
+        "unknown".to_string()
+    } else {
+        username.to_string()
+    };
+    let slug = sender["slug"].as_str().unwrap_or("").trim();
+    let sender_login = if slug.is_empty() {
+        sender_display.clone()
+    } else {
+        slug.to_string()
+    };
+    let identity = &sender["identity"];
+    let raw_color_rgb = identity["color"]
+        .as_str()
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| deterministic_color(&sender_login));
+    let color_rgb = readable_username_color(raw_color_rgb);
+
+    let mut badge_image_urls: Vec<String> = Vec::new();
+    let mut badges: Vec<String> = Vec::new();
+    let mut seen_v2_names: HashSet<String> = HashSet::new();
+    let mut is_mod = false;
+    let mut is_vip = false;
+    let mut is_broadcaster = false;
+    let mut sub_months: Option<u32> = None;
+
+    // badges_v2 (image badges), sort_order ascending; imageless ones become text pills.
+    let mut v2: Vec<&serde_json::Value> = identity["badges_v2"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    v2.sort_by_key(|b| b["sort_order"].as_i64().unwrap_or(0));
+    for b in &v2 {
+        let name = b["name"].as_str().unwrap_or("").trim().to_lowercase();
+        let kind = b["badge_type"].as_str().unwrap_or("").trim().to_lowercase();
+        let kind_eff: &str = if !kind.is_empty() { kind.as_str() } else { name.as_str() };
+        match kind_eff {
+            "broadcaster" => is_broadcaster = true,
+            "moderator" => is_mod = true,
+            "vip" => is_vip = true,
+            _ => {}
+        }
+        if let Some(url) = b["image_url"].as_str().filter(|s| !s.trim().is_empty()) {
+            badge_image_urls.push(url.to_string());
+            if !name.is_empty() {
+                seen_v2_names.insert(name.clone());
+            }
+            continue;
+        }
+        let label = kick_badge_label(kind_eff).map(|s| s.to_string()).unwrap_or_else(|| {
+            let src = if !name.is_empty() {
+                name.as_str()
+            } else {
+                kind_eff
+            };
+            src.trim().to_uppercase()
+        });
+        if label.is_empty() {
+            continue;
+        }
+        let level = b["metadata"]["level"]
+            .as_i64()
+            .map(|n| n.to_string())
+            .or_else(|| b["metadata"]["level"].as_str().map(|s| s.trim().to_string()));
+        badges.push(match level {
+            Some(l) if !l.is_empty() => format!("{label} {l}"),
+            _ => label,
+        });
+    }
+
+    // Legacy badges (text pills), sort_order ascending; skip kinds already
+    // shown as v2 images (mirrors the extension's seen-set).
+    let mut legacy: Vec<&serde_json::Value> = identity["badges"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    legacy.sort_by_key(|b| b["sort_order"].as_i64().unwrap_or(0));
+    for b in &legacy {
+        let kind = b["type"].as_str().unwrap_or("").trim().to_lowercase();
+        match kind.as_str() {
+            "broadcaster" => is_broadcaster = true,
+            "moderator" => is_mod = true,
+            "vip" => is_vip = true,
+            "subscriber" | "founder" => {
+                if sub_months.is_none() {
+                    sub_months = kick_json_id(&b["count"]).and_then(|c| c.parse::<u32>().ok());
+                }
+            }
+            _ => {}
+        }
+        if seen_v2_names.contains(kind.as_str()) {
+            continue;
+        }
+        let label = kick_badge_label(&kind).map(|s| s.to_string()).unwrap_or_else(|| {
+            let t = b["text"].as_str().unwrap_or("").trim();
+            if !t.is_empty() {
+                t.to_uppercase()
+            } else {
+                kind.to_uppercase()
+            }
+        });
+        if label.is_empty() {
+            continue;
+        }
+        let pill = if kind == "subscriber" {
+            match kick_json_id(&b["count"]) {
+                Some(c) if !c.is_empty() => format!("{label} {c}"),
+                _ => label,
+            }
+        } else {
+            label
+        };
+        badges.push(pill);
+    }
+
+    // Reply metadata arrives as a JSON string (or the literal "null") on history
+    // items, and as an object in some live payloads.
+    let metadata = match &raw["metadata"] {
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(s).unwrap_or(serde_json::Value::Null)
+        }
+        other => other.clone(),
+    };
+    let has_reply = metadata["original_message"].is_object()
+        && metadata["original_sender"].is_object();
+    let reply_parent_user = if has_reply {
+        metadata["original_sender"]["username"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+    let reply_parent_msg_body = if has_reply {
+        metadata["original_message"]["content"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+    let reply_parent_msg_id = if has_reply {
+        kick_json_id(&metadata["original_message"]["id"])
+    } else {
+        None
+    };
+
+    Some(ChatMessage {
+        id,
+        timestamp_ms: kick_timestamp_ms(&raw),
+        sender_login,
+        sender_display,
+        color_rgb,
+        raw_color_rgb,
+        badges,
+        badge_pairs: Vec::new(),
+        sub_months,
+        text: raw["content"].as_str().unwrap_or("").to_string(),
+        twitch_emotes: Vec::new(),
+        bits: 0,
+        is_notice: false,
+        notice_msg_id: None,
+        notice_header: None,
+        notice_color: None,
+        notice_params: HashMap::new(),
+        is_first_msg: false,
+        is_mod,
+        is_vip,
+        is_broadcaster,
+        reply_parent_user,
+        reply_parent_msg_id,
+        reply_parent_msg_body,
+        reply_thread_parent_msg_id: None,
+        reply_thread_parent_user: None,
+        source_room_id: None,
+        is_historical: false,
+        repeat_count: 1,
+        platform: "kick".into(),
+        badge_image_urls,
+    })
+}
+
+/// Best-effort one-line rendering of Kick subscription/gift system events
+/// (port of the extension's `describeKickSystem`).
+pub(crate) fn describe_kick_system(
+    event_name: &str,
+    data: &serde_json::Value,
+) -> Option<String> {
+    if !data.is_object() {
+        return None;
+    }
+    let name = data["username"]
+        .as_str()
+        .or_else(|| data["user"]["username"].as_str())
+        .or_else(|| data["gifter_username"].as_str())
+        .unwrap_or("")
+        .trim();
+    match event_name {
+        "App\\Events\\SubscriptionEvent" => {
+            if name.is_empty() {
+                None
+            } else {
+                Some(format!("{name} subscribed"))
+            }
+        }
+        "App\\Events\\GiftedSubscriptionsEvent" => {
+            let count = data["gifted_usernames"]
+                .as_array()
+                .map(|a| a.len())
+                .filter(|&n| n > 0)
+                .or_else(|| data["quantity"].as_u64().map(|q| q as usize))
+                .unwrap_or(1);
+            Some(format!(
+                "{} gifted {} subscription{}",
+                if name.is_empty() { "Someone" } else { name },
+                count,
+                if count == 1 { "" } else { "s" }
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum KickPusherAction {
+    Message(ChatMessage),
+    Delete(String),
+    Clear,
+    System(String),
+    Failure(String),
+}
+
+fn kick_frame_data(frame: &serde_json::Value) -> serde_json::Value {
+    match &frame["data"] {
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(s).unwrap_or(serde_json::Value::Null)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Maps one raw Pusher frame to a typed Kick action (pure; unit-testable).
+pub(crate) fn parse_kick_pusher_frame(raw: &str) -> Option<KickPusherAction> {
+    let frame: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let name = frame["event"].as_str().unwrap_or("");
+    let data = kick_frame_data(&frame);
+    match name {
+        "App\\Events\\ChatMessageEvent" => {
+            parse_kick_message(data).map(KickPusherAction::Message)
+        }
+        "App\\Events\\ChatMessageDeletedEvent" => {
+            let id = kick_json_id(&data["id"])
+                .or_else(|| kick_json_id(&data["message_id"]))
+                .or_else(|| kick_json_id(&data["messageId"]))?;
+            Some(KickPusherAction::Delete(id))
+        }
+        "App\\Events\\ChatroomClearChatMessagesEvent" => Some(KickPusherAction::Clear),
+        _ if name.starts_with("App\\Events\\") => {
+            describe_kick_system(name, &data).map(KickPusherAction::System)
+        }
+        _ => None,
+    }
+}
+
+async fn resolve_kick_pusher_config() -> (String, String) {
+    let fallback = || {
+        (
+            KICK_PUSHER_FALLBACK_KEY.to_string(),
+            KICK_PUSHER_FALLBACK_CLUSTER.to_string(),
+        )
+    };
+    let body = serde_json::json!({
+        "client": { "id": uuid::Uuid::new_v4().to_string(), "type": "web" },
+        "capabilities": { "accepted_providers": [{ "provider": "pusher" }] },
+    });
+    let url = "https://web.kick.com/api/v1/realtime/connection";
+    let Some(json) = kick_curl_json("POST", url, Some(&body), "pusher config POST").await
+    else {
+        return fallback();
+    };
+    if let Some(conns) = json["data"]["connections"].as_array() {
+        for c in conns {
+            if c["provider"].as_str() == Some("pusher") {
+                if let Some(key) = c["credentials"]["app_key"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    let cluster = c["credentials"]["cluster"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("us2");
+                    return (key.to_string(), cluster.to_string());
+                }
+            }
+        }
+    }
+    eprintln!(
+        "[kick] pusher config POST: no pusher provider in response: {}",
+        kick_body_snippet(&json.to_string())
+    );
+    fallback()
+}
+
+async fn run_kick_pusher_loop(
+    chat_id: String,
+    act_tx: mpsc::UnboundedSender<KickPusherAction>,
+) {
+    let mut retry: u32 = 0;
+    let mut cache: Option<(std::time::Instant, (String, String))> = None;
+    loop {
+        if act_tx.is_closed() {
+            break;
+        }
+        let subscribed_once =
+            kick_pusher_connect_once(&chat_id, &act_tx, &mut cache).await;
+        if act_tx.is_closed() {
+            break;
+        }
+        if subscribed_once {
+            retry = 0;
+        }
+        let delay_ms = (1000u64)
+            .saturating_mul(1u64 << retry.min(10))
+            .min(30_000);
+        retry = retry.saturating_add(1);
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
+}
+
+/// One Pusher connection attempt; returns `true` if the chatroom subscription
+/// succeeded at least once during the attempt (drives backoff reset).
+async fn kick_pusher_connect_once(
+    chat_id: &str,
+    act_tx: &mpsc::UnboundedSender<KickPusherAction>,
+    cache: &mut Option<(std::time::Instant, (String, String))>,
+) -> bool {
+    let (key, cluster) = match cache {
+        Some((at, v)) if at.elapsed() < KICK_PUSHER_CONFIG_TTL => v.clone(),
+        _ => {
+            let v = resolve_kick_pusher_config().await;
+            *cache = Some((std::time::Instant::now(), v.clone()));
+            v
+        }
+    };
+    let url = format!(
+        "wss://ws-{cluster}.pusher.com/app/{key}?protocol=7&client=js&version=8.4.0&flash=false"
+    );
+    let Ok((ws, _)) = connect_async(&url).await else {
+        return false;
+    };
+    let (mut write, mut read) = ws.split();
+    let channel = format!("chatrooms.{chat_id}.v2");
+    let mut subscribed = false;
+    let guard = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(120));
+    ping.tick().await; // consume the immediate first tick
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(guard), if !subscribed => {
+                return subscribed;
+            }
+            _ = ping.tick() => {
+                if write
+                    .send(Message::Text(r#"{"event":"pusher:ping","data":{}}"#.into()))
+                    .await
+                    .is_err()
+                {
+                    return subscribed;
+                }
+            }
+            msg = read.next() => {
+                match msg {
+                    Some(Ok(Message::Text(raw))) => {
+                        let frame: serde_json::Value =
+                            match serde_json::from_str(&raw) {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                        match frame["event"].as_str().unwrap_or("") {
+                            "pusher:connection_established" => {
+                                let sub = serde_json::json!({
+                                    "event": "pusher:subscribe",
+                                    "data": { "channel": channel },
+                                })
+                                .to_string();
+                                if write.send(Message::Text(sub)).await.is_err() {
+                                    return subscribed;
+                                }
+                            }
+                            "pusher_internal:subscription_succeeded" => {
+                                subscribed = true;
+                            }
+                            "pusher:ping" => {
+                                let _ = write
+                                    .send(Message::Text(
+                                        r#"{"event":"pusher:pong","data":{}}"#.into(),
+                                    ))
+                                    .await;
+                            }
+                            "pusher:error" | "pusher_internal:subscription_error"
+                            | "pusher:subscription_error" => {
+                                let ev_name = frame["event"].as_str().unwrap_or("");
+                                if ev_name == "pusher:error" {
+                                    *cache = None;
+                                }
+                                let data = kick_frame_data(&frame);
+                                let detail = data["message"]
+                                    .as_str()
+                                    .or_else(|| data["error"].as_str())
+                                    .or_else(|| data.as_str())
+                                    .unwrap_or("Pusher error");
+                                let _ = act_tx
+                                    .send(KickPusherAction::Failure(detail.to_string()));
+                                return subscribed;
+                            }
+                            _ => {
+                                if let Some(action) = parse_kick_pusher_frame(&raw) {
+                                    if act_tx.send(action).is_err() {
+                                        return subscribed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => return subscribed,
+                    Some(Err(_)) => return subscribed,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct KickSeenIds {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl KickSeenIds {
+    /// Records `id`; returns `true` when it was not seen before. When the set
+    /// grows past the cap the oldest half is dropped.
+    fn insert(&mut self, id: &str) -> bool {
+        if !self.set.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        if self.set.len() > KICK_SEEN_CAP {
+            let drop_n = self.set.len() / 2;
+            for _ in 0..drop_n {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+        true
+    }
+}
+
+fn kick_notice_message(text: String, msg_id: &str) -> ChatMessage {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = Utc::now().timestamp_millis();
+    let mut notice_params: HashMap<String, String> = HashMap::new();
+    notice_params.insert("raw_body".into(), text.clone());
+    ChatMessage {
+        id: format!("kick-sys-{now}-{n}"),
+        timestamp_ms: now,
+        sender_login: "kick".into(),
+        sender_display: "Kick".into(),
+        color_rgb: [83, 252, 24],
+        raw_color_rgb: [83, 252, 24],
+        badges: Vec::new(),
+        badge_pairs: Vec::new(),
+        sub_months: None,
+        text: text.clone(),
+        twitch_emotes: Vec::new(),
+        bits: 0,
+        is_notice: true,
+        notice_msg_id: Some(msg_id.into()),
+        notice_header: Some(text),
+        notice_color: None,
+        notice_params,
+        is_first_msg: false,
+        is_mod: false,
+        is_vip: false,
+        is_broadcaster: false,
+        reply_parent_user: None,
+        reply_parent_msg_id: None,
+        reply_parent_msg_body: None,
+        reply_thread_parent_msg_id: None,
+        reply_thread_parent_user: None,
+        source_room_id: None,
+        is_historical: false,
+        repeat_count: 1,
+        platform: "kick".into(),
+        badge_image_urls: Vec::new(),
+    }
+}
+
+fn maybe_kick_failure_notice(
+    event_tx: &mpsc::UnboundedSender<ChatEvent>,
+    last: &mut Option<std::time::Instant>,
+    kick_slug: &str,
+) {
+    let now = std::time::Instant::now();
+    let due = last.map_or(true, |t| {
+        now.duration_since(t) >= std::time::Duration::from_secs(60)
+    });
+    if due {
+        *last = Some(now);
+        let _ = event_tx.send(ChatEvent::Message(kick_notice_message(
+            format!("Kick chat unavailable: {kick_slug} — retrying…"),
+            "kick_unavailable",
+        )));
+    }
+}
+
+/// Spawns a read-only Kick chat session feeding `ChatEvent`s for one Kick
+/// chatroom (history seed + Pusher live feed + history poll reconciler,
+/// deduped by message id). The returned handle stops the session via
+/// `disconnect()`/drop, mirroring `spawn_chat_session`.
+pub fn spawn_kick_chat_session(
+    kick_slug: String,
+    chat_id: String,
+    event_tx: mpsc::UnboundedSender<ChatEvent>,
+) -> ChatHandle {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ChatCommand>();
+    let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(1);
+    bg_tasks.push(tokio::spawn(run_kick_chat_session(
+        kick_slug,
+        chat_id,
+        event_tx,
+        cmd_rx,
+    )));
+    ChatHandle {
+        cmd_tx,
+        bg_tasks: std::sync::Mutex::new(bg_tasks),
+    }
+}
+
+async fn run_kick_chat_session(
+    kick_slug: String,
+    chat_id: String,
+    event_tx: mpsc::UnboundedSender<ChatEvent>,
+    mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
+) {
+    let mut seen = KickSeenIds::default();
+
+    // History seed first (page is newest-first; emit ascending, marked historical).
+    let mut seed_failed = false;
+    match fetch_kick_history_page(&chat_id).await {
+        Some(raws) => {
+            for raw in raws.iter().rev() {
+                if let Some(mut m) = parse_kick_message(raw.clone()) {
+                    if seen.insert(&m.id) {
+                        m.is_historical = true;
+                        let _ = event_tx.send(ChatEvent::Message(m));
+                    }
+                }
+            }
+        }
+        None => seed_failed = true,
+    }
+    let _ = event_tx.send(ChatEvent::Message(kick_notice_message(
+        format!("Kick chat connected: {kick_slug}"),
+        "kick_connected",
+    )));
+    let mut last_failure_notice: Option<std::time::Instant> = None;
+    if seed_failed {
+        maybe_kick_failure_notice(&event_tx, &mut last_failure_notice, &kick_slug);
+    }
+
+    let (act_tx, mut act_rx) = mpsc::unbounded_channel::<KickPusherAction>();
+    let pusher_task = tokio::spawn(run_kick_pusher_loop(chat_id.clone(), act_tx));
+    let mut pusher_dead = false;
+
+    let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
+    poll.tick().await; // consume the immediate first tick
+    let mut poll_failures: u32 = 0;
+    let mut tick_count: u64 = 0;
+    let mut last_clear_notice: Option<std::time::Instant> = None;
+
+    'outer: loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    None | Some(ChatCommand::Disconnect) => break 'outer,
+                    // Kick feed is read-only; sending stays on the Twitch session.
+                    Some(ChatCommand::SendMessage { .. }) => {}
+                }
+            }
+            act = act_rx.recv(), if !pusher_dead => {
+                match act {
+                    None => pusher_dead = true,
+                    Some(KickPusherAction::Message(m)) => {
+                        if seen.insert(&m.id) {
+                            let _ = event_tx.send(ChatEvent::Message(m));
+                        }
+                    }
+                    Some(KickPusherAction::Delete(id)) => {
+                        let _ = event_tx.send(ChatEvent::DeleteMessage(id));
+                    }
+                    // ChatEvent has no clear-all variant (only DeleteMessage /
+                    // ClearUser), so a clear-chat push surfaces as a throttled
+                    // (3s debounce) system notice instead of an invented variant.
+                    Some(KickPusherAction::Clear) => {
+                        let now = std::time::Instant::now();
+                        let due = last_clear_notice.map_or(true, |t| {
+                            now.duration_since(t) >= std::time::Duration::from_secs(3)
+                        });
+                        if due {
+                            last_clear_notice = Some(now);
+                            let _ = event_tx.send(ChatEvent::Message(kick_notice_message(
+                                "Kick chat was cleared".into(),
+                                "kick_cleared",
+                            )));
+                        }
+                    }
+                    Some(KickPusherAction::System(text)) => {
+                        let _ = event_tx.send(ChatEvent::Message(kick_notice_message(
+                            text,
+                            "kick_system",
+                        )));
+                    }
+                    Some(KickPusherAction::Failure(_detail)) => {
+                        maybe_kick_failure_notice(
+                            &event_tx,
+                            &mut last_failure_notice,
+                            &kick_slug,
+                        );
+                    }
+                }
+            }
+            _ = poll.tick() => {
+                tick_count = tick_count.saturating_add(1);
+                // Repeated history failures back off from 5s polls to ~30s.
+                if poll_failures >= 3 && tick_count % 6 != 0 {
+                    continue 'outer;
+                }
+                match fetch_kick_history_page(&chat_id).await {
+                    Some(raws) => {
+                        poll_failures = 0;
+                        for raw in raws.iter().rev() {
+                            if let Some(m) = parse_kick_message(raw.clone()) {
+                                if seen.insert(&m.id) {
+                                    let _ = event_tx.send(ChatEvent::Message(m));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        poll_failures = poll_failures.saturating_add(1);
+                        maybe_kick_failure_notice(
+                            &event_tx,
+                            &mut last_failure_notice,
+                            &kick_slug,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    pusher_task.abort();
 }
 
 async fn run_raid_pubsub_listener(
@@ -825,6 +1785,22 @@ fn shared_chat_http() -> &'static reqwest::Client {
     })
 }
 
+/// Dedicated Kick HTTP client: HTTP/1.1-only with a browser UA. Kick's edge
+/// rejects the shared client's HTTP/2 + rustls fingerprint with
+/// `403 Forbidden: Request blocked by security policy` (curl/OpenSSL passes).
+fn kick_http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .pool_max_idle_per_host(4)
+            .http1_only()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .build()
+            .expect("xtra-chat Kick HTTP client")
+    })
+}
+
 async fn fetch_recent_messages(channel: &str, limit: usize) -> Result<Vec<ChatMessage>> {
     let url = format!("https://recent-messages.robotty.de/api/v2/recent-messages/{channel}?limit={limit}");
     let val: serde_json::Value = shared_chat_http()
@@ -854,6 +1830,7 @@ pub async fn fetch_third_party_emotes(
     oauth_token: Option<&str>,
     client_id: Option<&str>,
     user_id: Option<&str>,
+    kick_user_id: Option<&str>,
 ) -> Result<HashMap<String, ThirdPartyEmote>> {
     let client = shared_chat_http();
     let mut map = HashMap::new();
@@ -1227,6 +2204,16 @@ pub async fn fetch_third_party_emotes(
         if let Ok(resp) = client.get(&stv_url).send().await {
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 ingest_7tv_array(&mut map, &val["emote_set"]["emotes"], "channel", &mut seq);
+            }
+        }
+
+        // 7TV Kick channel emotes (merged feed; channel set overwrites globals/twitch codes, same as the Twitch channel set above)
+        if let Some(kick_uid) = kick_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let kick_stv_url = format!("https://7tv.io/v3/users/kick/{kick_uid}");
+            if let Ok(resp) = client.get(&kick_stv_url).send().await {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    ingest_7tv_array(&mut map, &val["emote_set"]["emotes"], "channel", &mut seq);
+                }
             }
         }
 
@@ -1986,6 +2973,8 @@ pub fn parse_irc_line(line: &str) -> Option<ChatMessage> {
         source_room_id,
         is_historical: tags.get("historical").copied() == Some("1"),
         repeat_count: 1,
+        platform: "twitch".into(),
+        badge_image_urls: Vec::new(),
     })
 }
 
@@ -2440,5 +3429,72 @@ mod tests {
             partner.tiers[1].image_url,
             "https://d3aqoihi2n8ty8.cloudfront.net/partner-actions/26301881/uuid-1/100/dark/animated/2.gif"
         );
+    }
+
+    #[test]
+    fn parses_kick_message_badges_reply_and_emote_token() {
+        let raw = serde_json::json!({
+            "id": "9c2f1a00-1111-4222-8333-444455556666",
+            "content": "hello [emote:12345:KEKW] world",
+            "created_at": "2026-12-17T12:00:00Z",
+            "type": "message",
+            "metadata": "{\"original_sender\":{\"id\":7,\"username\":\"StreamerOne\"},\"original_message\":{\"id\":\"parent-1\",\"content\":\"parent text\",\"created_at\":1765972800000000}}",
+            "sender": {
+                "id": 42,
+                "slug": "kickuser",
+                "username": "KickUser",
+                "identity": {
+                    "color": "#BAFEA3",
+                    "badges": [
+                        { "type": "subscriber", "text": "Subscriber", "count": 14, "sort_order": 3 },
+                        { "type": "moderator", "text": "Moderator", "sort_order": 1 }
+                    ],
+                    "badges_v2": [
+                        { "name": "Subscriber", "badge_type": "subscriber", "image_url": "https://example.com/sub.png", "selected": true, "sort_order": 2, "metadata": { "level": 14 } },
+                        { "name": "Verified", "badge_type": "verified", "image_url": "", "selected": false, "sort_order": 1, "metadata": {} }
+                    ]
+                }
+            }
+        });
+        let msg = parse_kick_message(raw).expect("kick message parses");
+        assert_eq!(msg.platform, "kick");
+        assert_eq!(msg.id, "9c2f1a00-1111-4222-8333-444455556666");
+        assert_eq!(msg.sender_login, "kickuser");
+        assert_eq!(msg.sender_display, "KickUser");
+        assert_eq!(msg.raw_color_rgb, [0xBA, 0xFE, 0xA3]);
+        assert_eq!(msg.text, "hello [emote:12345:KEKW] world");
+        assert_eq!(
+            msg.badge_image_urls,
+            vec!["https://example.com/sub.png".to_string()]
+        );
+        // Imageless v2 badge -> VERIFIED pill (sort_order 1); legacy MOD pill;
+        // legacy SUB pill deduped against the v2 SUB image badge.
+        assert_eq!(
+            msg.badges,
+            vec!["VERIFIED".to_string(), "MOD".to_string()]
+        );
+        assert!(msg.is_mod);
+        assert_eq!(msg.sub_months, Some(14));
+        assert_eq!(msg.reply_parent_user.as_deref(), Some("StreamerOne"));
+        assert_eq!(msg.reply_parent_msg_id.as_deref(), Some("parent-1"));
+        assert_eq!(msg.reply_parent_msg_body.as_deref(), Some("parent text"));
+        assert!((1_797_400_000_000..1_797_600_000_000).contains(&msg.timestamp_ms));
+        assert_eq!(msg.bits, 0);
+        assert!(!msg.is_historical);
+    }
+
+    #[test]
+    fn maps_kick_pusher_delete_and_system_events() {
+        let frame = r#"{"event":"App\\Events\\ChatMessageDeletedEvent","data":"{\"id\":\"del-1\"}"}"#;
+        match parse_kick_pusher_frame(frame) {
+            Some(KickPusherAction::Delete(id)) => assert_eq!(id, "del-1"),
+            other => panic!("expected Delete action, got {other:?}"),
+        }
+
+        let sub = r#"{"event":"App\\Events\\SubscriptionEvent","data":{"username":"Alice"}}"#;
+        match parse_kick_pusher_frame(sub) {
+            Some(KickPusherAction::System(text)) => assert_eq!(text, "Alice subscribed"),
+            other => panic!("expected System action, got {other:?}"),
+        }
     }
 }
