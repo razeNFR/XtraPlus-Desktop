@@ -1585,4 +1585,11 @@ export default {
   chat_viewers_loading: "جارٍ تحميل المشاهدين…",
   set_ch_resume_copy: "استئناف التمرير بعد النسخ",
   set_ch_resume_copy_desc: "يستأنف تمرير الدردشة المتوقف تلقائيًا عند نسخ رسالة.",
+  tt_follow_category: "متابعة الفئة",
+  tt_unfollow_category: "إلغاء متابعة الفئة",
+  toast_cat_followed: "تتم متابعة {cat} الآن",
+  toast_cat_unfollowed: "تم إلغاء متابعة {cat}",
+  empty_no_followed_cats: "لا توجد فئات متابعة بعد. انقر على رمز القلب لأي فئة في التصفح لمتابعتها.",
+  set_nvidia_drs: "ملف NVIDIA G-SYNC التلقائي",
+  set_nvidia_drs_desc: "يضبط تلقائيًا ملف NVIDIA لتطبيق XtraPlus Desktop (تحديث ثابت) لمنع تقطع G-SYNC. قم بإيقافه إذا كنت تريد إدارة G-SYNC/V-Sync يدويًا في لوحة تحكم NVIDIA أو Profile Inspector. يتطلب إعادة التشغيل.",
 };

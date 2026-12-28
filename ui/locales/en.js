@@ -1203,4 +1203,11 @@ export default {
   chat_viewers_loading: "Loading viewers…",
   set_ch_resume_copy: "Resume scrolling after copying",
   set_ch_resume_copy_desc: "Automatically resumes paused chat scrolling when you copy a message.",
+  tt_follow_category: "Follow category",
+  tt_unfollow_category: "Unfollow category",
+  toast_cat_followed: "Now following {cat}",
+  toast_cat_unfollowed: "Unfollowed {cat}",
+  empty_no_followed_cats: "No followed categories yet. Click the heart on any category in Browse to follow it.",
+  set_nvidia_drs: "Automatic NVIDIA G-SYNC profile",
+  set_nvidia_drs_desc: "Automatically configures the XtraPlus Desktop NVIDIA profile (Fixed Refresh) to prevent G-SYNC stutter. Turn off if you want to manage G-SYNC/V-Sync manually in NVIDIA Control Panel or Profile Inspector. Requires a restart.",
 };

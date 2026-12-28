@@ -1715,6 +1715,8 @@ impl TwitchClient {
     }
 
     pub async fn resolve_clip_video_url(&self, slug: &str) -> Result<String> {
+        // Modern Twitch Clip GQL (`assets` with aspectRatio + videoQualities, exact XtraPlus Android parity)
+        // with legacy `videoQualities` fallback so both new and older clips resolve cleanly.
         let query = r#"
             query ClipAccess($slug: ID!) {
                 clip(slug: $slug) {
@@ -1722,8 +1724,17 @@ impl TwitchClient {
                         signature
                         value
                     }
+                    assets {
+                        aspectRatio
+                        videoQualities {
+                            quality
+                            frameRate
+                            sourceURL
+                        }
+                    }
                     videoQualities {
                         quality
+                        frameRate
                         sourceURL
                     }
                 }
@@ -1738,18 +1749,245 @@ impl TwitchClient {
         let val = clip["playbackAccessToken"]["value"]
             .as_str()
             .ok_or_else(|| anyhow!("Missing clip token"))?;
-        let src = clip["videoQualities"]
+
+        let pick_best_quality = |arr: &[Value]| -> Option<String> {
+            arr.iter()
+                .filter_map(|q| {
+                    let src = q["sourceURL"].as_str()?.trim();
+                    if src.is_empty() {
+                        return None;
+                    }
+                    let res = q["quality"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let fps = q["frameRate"].as_f64().unwrap_or(0.0) as u32;
+                    Some(((res, fps), src.to_string()))
+                })
+                .max_by_key(|(score, _)| *score)
+                .map(|(_, src)| src)
+        };
+
+        let src_from_assets = clip["assets"]
             .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|q| q["sourceURL"].as_str())
+            .and_then(|assets| {
+                // Prefer widest (landscape 16:9) asset first, matching XtraPlus Android PlayerRepository.kt
+                assets
+                    .iter()
+                    .filter(|a| {
+                        a["videoQualities"]
+                            .as_array()
+                            .is_some_and(|vq| !vq.is_empty())
+                    })
+                    .max_by(|a, b| {
+                        let ra = a["aspectRatio"].as_f64().unwrap_or(0.0);
+                        let rb = b["aspectRatio"].as_f64().unwrap_or(0.0);
+                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .and_then(|best| best["videoQualities"].as_array())
+                    .and_then(|arr| pick_best_quality(arr))
+            });
+
+        let src = src_from_assets
+            .or_else(|| clip["videoQualities"].as_array().and_then(|arr| pick_best_quality(arr)))
             .ok_or_else(|| anyhow!("No clip quality URL"))?;
-        let mut url = Url::parse(src)?;
+
+        let mut url = Url::parse(&src)?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("sig", sig);
             q.append_pair("token", val);
         }
         Ok(url.to_string())
+    }
+
+    /// Fetch Twitch categories/games followed by the active authenticated user (exact XtraPlus Android parity).
+    pub async fn fetch_followed_games(&self) -> Result<Vec<GameInfo>> {
+        let Some((tok, use_android)) = self.mutation_auth() else {
+            return Ok(Vec::new());
+        };
+        let format_box_art = |raw: &str| -> String {
+            raw.replace("{width}", "220").replace("{height}", "294")
+        };
+        let parse_nodes = |nodes: &[Value]| -> Vec<GameInfo> {
+            let mut out = Vec::new();
+            for n in nodes {
+                let Some(id) = n["id"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let name = n["displayName"]
+                    .as_str()
+                    .or_else(|| n["name"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let tags = n["tags"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t["localizedName"].as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(GameInfo {
+                    id: id.to_string(),
+                    name,
+                    slug: n["slug"].as_str().unwrap_or("").to_string(),
+                    viewers_count: n["viewersCount"].as_u64().unwrap_or(0),
+                    channels_count: n["broadcastersCount"].as_u64().unwrap_or(0),
+                    box_art_url: format_box_art(n["boxArtURL"].as_str().unwrap_or("")),
+                    tags,
+                });
+            }
+            out
+        };
+
+        // 1) Try inline query (same fields as XtraPlus Android UserFollowedGames.graphql)
+        let query = r#"
+            query UserFollowedGames($first: Int) {
+                currentUser {
+                    followedGames(first: $first, type: ALL) {
+                        nodes {
+                            id
+                            slug
+                            displayName
+                            boxArtURL(width: 220, height: 294)
+                            viewersCount
+                            broadcastersCount
+                            tags(tagType: CONTENT) { localizedName }
+                        }
+                    }
+                }
+            }
+        "#;
+        let body = json!({ "query": query, "variables": { "first": 100 } });
+        if let Ok(data) = self.gql_post(&body, use_android, Some(tok)).await {
+            if let Some(nodes) = data["data"]["currentUser"]["followedGames"]["nodes"].as_array() {
+                let parsed = parse_nodes(nodes);
+                if !parsed.is_empty() || data["errors"].is_null() {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        // 2) Fallback to persisted query FollowingGames_CurrentUser (XtraPlus Android GraphQLRepository.kt)
+        let pq_body = json!({
+            "operationName": "FollowingGames_CurrentUser",
+            "variables": { "limit": 100, "type": "ALL" },
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": "f3c5d45175d623ed3d5ff4ca4c7de379ea6a1a4852236087dc1b81b7dbfd3114"
+                }
+            }
+        });
+        let data = self.gql_post(&pq_body, use_android, Some(tok)).await?;
+        let nodes = data["data"]["currentUser"]["followedGames"]["nodes"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        Ok(parse_nodes(nodes))
+    }
+
+    /// Look up a single Twitch game/category by display name (resolves ID, box art, viewers).
+    pub async fn fetch_game_info(&self, name: &str) -> Result<Option<GameInfo>> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let query = r#"
+            query GameByName($name: String!) {
+                game(name: $name) {
+                    id
+                    slug
+                    displayName
+                    boxArtURL(width: 220, height: 294)
+                    viewersCount
+                    broadcastersCount
+                    tags(tagType: CONTENT) { localizedName }
+                }
+            }
+        "#;
+        let body = json!({ "query": query, "variables": { "name": clean } });
+        let data = self.gql_post(&body, true, None).await?;
+        let g = &data["data"]["game"];
+        let Some(id) = g["id"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let tags = g["tags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t["localizedName"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Some(GameInfo {
+            id: id.to_string(),
+            name: g["displayName"].as_str().unwrap_or(clean).to_string(),
+            slug: g["slug"].as_str().unwrap_or("").to_string(),
+            viewers_count: g["viewersCount"].as_u64().unwrap_or(0),
+            channels_count: g["broadcastersCount"].as_u64().unwrap_or(0),
+            box_art_url: g["boxArtURL"]
+                .as_str()
+                .unwrap_or("")
+                .replace("{width}", "220")
+                .replace("{height}", "294"),
+            tags,
+        }))
+    }
+
+    /// Real Twitch Follow / Unfollow Category persisted mutation (exact XtraPlus Android parity).
+    pub async fn set_follow_game(&self, game_id: &str, follow: bool) -> Result<bool> {
+        let Some((tok, use_android)) = self.mutation_auth() else {
+            return Ok(false);
+        };
+        if game_id.trim().is_empty() {
+            return Err(anyhow!("Twitch game ID not found"));
+        }
+        let body = if follow {
+            json!({
+                "operationName": "FollowGameButton_FollowGame",
+                "variables": { "input": { "gameID": game_id } },
+                "extensions": {
+                    "persistedQuery": {
+                        "version": 1,
+                        "sha256Hash": "b846b65ba4bc9a3561dbe2d069d95deed9b9e031bcfda2482d1bedd84a1c2eb3"
+                    }
+                }
+            })
+        } else {
+            json!({
+                "operationName": "FollowGameButton_UnfollowGame",
+                "variables": { "input": { "gameID": game_id } },
+                "extensions": {
+                    "persistedQuery": {
+                        "version": 1,
+                        "sha256Hash": "811e02e396ebba0664f21ff002f2eff3c6f57e8af9aedb4f4dfa77cefd0db43d"
+                    }
+                }
+            })
+        };
+        let data = self.gql_post(&body, use_android, Some(tok)).await?;
+        let action = if follow { "follow_game" } else { "unfollow_game" };
+        if let Some(errs) = data["errors"].as_array().filter(|a| !a.is_empty()) {
+            let msg = errs
+                .first()
+                .and_then(|e| e["message"].as_str())
+                .unwrap_or("Twitch GraphQL error");
+            xtra_core::diag::warn(
+                "APP",
+                format!("[follow] Échec {action} Twitch (gid={game_id} · android={use_android}): {msg}"),
+            );
+            return Err(anyhow!("Twitch rejected ({action}): {msg}"));
+        }
+        xtra_core::diag::info(
+            "APP",
+            format!("[follow] {action} synchronisé sur Twitch (gid={game_id} · android={use_android})"),
+        );
+        Ok(true)
     }
 
     /// Real Twitch Follow / Unfollow GraphQL persisted mutation (exact XtraPlus Android parity).

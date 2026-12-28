@@ -197,6 +197,7 @@
                 <h1 id="browseCatTitle" class="page-title">—</h1>
                 <p id="browseCatSubtitle" class="page-subtitle" data-i18n="browse_cat_sub">Parcourir › Catégorie</p>
               </div>
+              <button id="btnFollowBrowseCat" type="button" class="ch-icon-btn hidden" title="Suivre cette catégorie"></button>
             </div>
             <div class="toolbar-group">
               <div class="filter-select-wrap">
@@ -251,6 +252,7 @@
             <button data-ftab="vods" class="search-tab"><span data-i18n="tab_vods">VOD</span> <span id="ftCountVods" class="search-tab-count hidden">0</span></button>
             <button data-ftab="clips" class="search-tab"><span data-i18n="tab_clips">Clips</span> <span id="ftCountClips" class="search-tab-count hidden">0</span></button>
             <button data-ftab="channels" class="search-tab"><span data-i18n="tab_channels">Chaînes</span> <span id="ftCountChannels" class="search-tab-count">0</span></button>
+            <button data-ftab="categories" class="search-tab"><span data-i18n="tab_categories">Catégories</span> <span id="ftCountCategories" class="search-tab-count">0</span></button>
             <button data-ftab="continue" class="search-tab"><span data-i18n="tab_continue">Reprendre</span> <span id="ftCountContinue" class="search-tab-count">0</span></button>
           </div>
           <div id="followingLiveWrap">
@@ -324,6 +326,15 @@
               </select>
             </div>
             <div id="followingChannelsGrid" class="channels-grid"></div>
+          </div>
+          <div id="followingCategoriesWrap" class="hidden">
+            <div class="following-toolbar">
+              <select id="followingCategoriesSort" class="pro-select small">
+                <option value="viewers_desc" data-i18n="fsort_viewers_desc">Spectateurs ↓</option>
+                <option value="alpha" data-i18n="fsort_alpha">Alphabétique (A–Z)</option>
+              </select>
+            </div>
+            <div id="followingCategoriesGrid" class="games-grid"></div>
           </div>
           <div id="followingContinueWrap" class="hidden">
             <div class="following-toolbar">

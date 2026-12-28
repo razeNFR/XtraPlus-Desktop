@@ -50,6 +50,7 @@ struct AppState {
     sysmon: Mutex<sysmon::SysMonitor>,
     discord_rpc: discord_rpc::DiscordRpcManager,
     vod_recovery_cancel: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    host_exe: Option<String>,
     events_tx: broadcast::Sender<BackendEvent>,
 }
 
@@ -1055,6 +1056,189 @@ async fn dispatch_command(
                 .await
                 .map_err(|e| e.to_string())?;
             to_val(res)
+        }
+
+        "fetch_followed_games" => {
+            let twitch = state.twitch.read().clone();
+            let twitch_games = twitch.fetch_followed_games().await.unwrap_or_default();
+            let local_games = state.storage.list_local_game_follows().unwrap_or_default();
+
+            #[derive(Serialize)]
+            struct FollowedGameDto {
+                id: String,
+                name: String,
+                slug: String,
+                viewers_count: u64,
+                channels_count: u64,
+                box_art_url: String,
+                tags: Vec<String>,
+                following_twitch: bool,
+                local_only: bool,
+            }
+
+            let mut merged: Vec<FollowedGameDto> = twitch_games
+                .into_iter()
+                .map(|g| FollowedGameDto {
+                    id: g.id,
+                    name: g.name,
+                    slug: g.slug,
+                    viewers_count: g.viewers_count,
+                    channels_count: g.channels_count,
+                    box_art_url: g.box_art_url,
+                    tags: g.tags,
+                    following_twitch: true,
+                    local_only: false,
+                })
+                .collect();
+
+            let mut missing_local: Vec<(String, String, String)> = Vec::new();
+            for (gid, gname, gart) in local_games {
+                let already = merged.iter().any(|m| {
+                    (!gid.is_empty() && !gid.starts_with("name:") && m.id == gid)
+                        || m.name.eq_ignore_ascii_case(&gname)
+                });
+                if !already {
+                    missing_local.push((gid, gname, gart));
+                }
+            }
+
+            // Enrich local-only followed categories with live viewer count & box art in parallel (capped at 16)
+            if !missing_local.is_empty() {
+                let mut futs = Vec::new();
+                for (gid, gname, gart) in missing_local.into_iter().take(24) {
+                    let tw = twitch.clone();
+                    futs.push(tokio::spawn(async move {
+                        let resolved = tw.fetch_game_info(&gname).await.ok().flatten();
+                        (gid, gname, gart, resolved)
+                    }));
+                }
+                for f in futs {
+                    if let Ok((gid, gname, gart, resolved)) = f.await {
+                        if let Some(info) = resolved {
+                            merged.push(FollowedGameDto {
+                                id: info.id,
+                                name: info.name,
+                                slug: info.slug,
+                                viewers_count: info.viewers_count,
+                                channels_count: info.channels_count,
+                                box_art_url: if info.box_art_url.is_empty() { gart } else { info.box_art_url },
+                                tags: info.tags,
+                                following_twitch: false,
+                                local_only: true,
+                            });
+                        } else {
+                            merged.push(FollowedGameDto {
+                                id: gid,
+                                name: gname,
+                                slug: String::new(),
+                                viewers_count: 0,
+                                channels_count: 0,
+                                box_art_url: gart,
+                                tags: Vec::new(),
+                                following_twitch: false,
+                                local_only: true,
+                            });
+                        }
+                    }
+                }
+            }
+
+            merged.sort_by(|a, b| {
+                b.viewers_count
+                    .cmp(&a.viewers_count)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            to_val(merged)
+        }
+
+        "toggle_follow_game" => {
+            let mut game_id = opt_str(&args, "game_id").unwrap_or_default();
+            let mut game_name = opt_str(&args, "game_name").unwrap_or_default();
+            let mut box_art_url = opt_str(&args, "box_art_url").unwrap_or_default();
+            let follow = opt_bool(&args, "follow").unwrap_or(true);
+            let twitch = state.twitch.read().clone();
+
+            if (game_id.is_empty() || game_id.starts_with("name:") || box_art_url.is_empty())
+                && !game_name.trim().is_empty()
+            {
+                if let Ok(Some(info)) = twitch.fetch_game_info(&game_name).await {
+                    if game_id.is_empty() || game_id.starts_with("name:") {
+                        game_id = info.id;
+                    }
+                    if game_name.trim().is_empty() {
+                        game_name = info.name;
+                    }
+                    if box_art_url.is_empty() {
+                        box_art_url = info.box_art_url;
+                    }
+                }
+            }
+
+            let mut synced_twitch = false;
+            if !game_id.is_empty() && !game_id.starts_with("name:") {
+                match twitch.set_follow_game(&game_id, follow).await {
+                    Ok(true) => synced_twitch = true,
+                    Ok(false) => {}
+                    Err(e) => {
+                        xtra_core::diag::warn(
+                            "APP",
+                            format!("[follow] Synchro catégorie Twitch ({game_name}) fallback local: {e}"),
+                        );
+                    }
+                }
+            }
+
+            if follow {
+                if !synced_twitch {
+                    let _ = state.storage.follow_game_local(&game_id, &game_name, &box_art_url);
+                } else {
+                    let _ = state.storage.unfollow_game_local(&game_id, &game_name);
+                }
+            } else {
+                let _ = state.storage.unfollow_game_local(&game_id, &game_name);
+            }
+
+            to_val(json!({
+                "following": follow,
+                "following_twitch": follow && synced_twitch,
+                "following_local": follow && !synced_twitch,
+                "game_id": game_id,
+                "game_name": game_name,
+                "box_art_url": box_art_url,
+            }))
+        }
+
+        "set_nvidia_drs_enabled" => {
+            let enabled = opt_bool(&args, "enabled").unwrap_or(true);
+            {
+                let mut cfg = state.config.write();
+                cfg.player.nvidia_drs_profile_enabled = enabled;
+                let _ = cfg.save(&state.paths.config_file);
+                state.proxy.update_config(cfg.clone());
+            }
+            let outcome = match state.host_exe.as_deref() {
+                Some(exe) if enabled => {
+                    let res = nvdrs::ensure_nvidia_drs_profile(exe);
+                    xtra_core::diag::info(
+                        "APP",
+                        format!("NVIDIA DRS réactivé par l'utilisateur pour {exe} -> {}", res.as_tag()),
+                    );
+                    res
+                }
+                Some(exe) => {
+                    let res = nvdrs::remove_nvidia_drs_profile(exe);
+                    xtra_core::diag::info(
+                        "APP",
+                        format!("NVIDIA DRS désactivé par l'utilisateur pour {exe} -> {}", res.as_tag()),
+                    );
+                    res
+                }
+                None => nvdrs::NvDrsOutcome::NotNvidia,
+            };
+            to_val(json!({
+                "enabled": enabled,
+                "outcome": outcome.as_tag(),
+            }))
         }
 
         "check_is_following" => {
@@ -2256,11 +2440,6 @@ async fn main() {
     }
 
     let host_exe = parse_host_exe();
-    let nv_drs_outcome = match host_exe.as_deref() {
-        Some(exe) => nvdrs::ensure_nvidia_drs_profile(exe),
-        None => nvdrs::NvDrsOutcome::NotNvidia,
-    };
-
     let token = std::env::var("XTRA_BACKEND_TOKEN").unwrap_or_default();
     let paths = AppPaths::resolve();
     let mut config = AppConfig::load_or_default(&paths.config_file);
@@ -2268,6 +2447,14 @@ async fn main() {
         config.gql_device_id = xtra_twitch::generate_persistent_device_id();
         let _ = config.save(&paths.config_file);
     }
+
+    let nv_drs_outcome = match host_exe.as_deref() {
+        Some(exe) if config.player.nvidia_drs_profile_enabled => {
+            nvdrs::ensure_nvidia_drs_profile(exe)
+        }
+        Some(_) => nvdrs::NvDrsOutcome::Disabled,
+        None => nvdrs::NvDrsOutcome::NotNvidia,
+    };
     xtra_core::diag::set_enabled(config.ui.debug_logs_enabled);
     let storage = Storage::open(&paths.db_file)
         .unwrap_or_else(|_| Storage::open_in_memory().expect("in-memory sqlite"));
@@ -2320,6 +2507,18 @@ async fn main() {
                     format!("NVIDIA DRS: profil déjà actif pour {exe} (G-SYNC=Fixed Refresh)"),
                 );
             }
+            nvdrs::NvDrsOutcome::Disabled => {
+                xtra_core::diag::info(
+                    "APP",
+                    format!("NVIDIA DRS: gestion automatique désactivée par l'utilisateur pour {exe}"),
+                );
+            }
+            nvdrs::NvDrsOutcome::Removed => {
+                xtra_core::diag::info(
+                    "APP",
+                    format!("NVIDIA DRS: profil 'XtraPlus Desktop' supprimé pour {exe}"),
+                );
+            }
             nvdrs::NvDrsOutcome::Error(e) => {
                 xtra_core::diag::warn(
                     "APP",
@@ -2344,6 +2543,7 @@ async fn main() {
         sysmon: Mutex::new(sysmon::SysMonitor::new(parent_pid)),
         discord_rpc: discord_rpc::DiscordRpcManager::start(),
         vod_recovery_cancel: Mutex::new(None),
+        host_exe,
         events_tx,
     });
 

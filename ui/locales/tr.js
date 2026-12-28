@@ -1586,4 +1586,11 @@ export default {
   chat_viewers_loading: "İzleyiciler yükleniyor…",
   set_ch_resume_copy: "Kopyaladıktan sonra kaydırmayı sürdür",
   set_ch_resume_copy_desc: "Bir mesajı kopyaladığınızda duraklatılan sohbet kaydırmasını otomatik sürdürür.",
+  tt_follow_category: "Kategoriyi takip et",
+  tt_unfollow_category: "Kategori takibini bırak",
+  toast_cat_followed: "{cat} takip ediliyor",
+  toast_cat_unfollowed: "{cat} takipten çıkarıldı",
+  empty_no_followed_cats: "Henüz takip edilen kategori yok. Takip etmek için Gözat bölümünde herhangi bir kategorinin kalbine tıklayın.",
+  set_nvidia_drs: "Otomatik NVIDIA G-SYNC profili",
+  set_nvidia_drs_desc: "G-SYNC takılmalarını önlemek için XtraPlus Desktop NVIDIA profilini (Sabit Yenileme) otomatik ayarlar. NVIDIA Denetim Masası veya Profile Inspector üzerinden G-SYNC/V-Sync ayarlarını elle yönetmek istiyorsanız kapatın. Yeniden başlatma gerekir.",
 };

@@ -1203,4 +1203,11 @@ export default {
   chat_viewers_loading: "Chargement des spectateurs…",
   set_ch_resume_copy: "Reprendre le défilement après copie",
   set_ch_resume_copy_desc: "Reprend automatiquement le défilement du chat dès que vous copiez un message.",
+  tt_follow_category: "Suivre la catégorie",
+  tt_unfollow_category: "Ne plus suivre la catégorie",
+  toast_cat_followed: "Catégorie suivie : {cat}",
+  toast_cat_unfollowed: "Catégorie retirée des suivis : {cat}",
+  empty_no_followed_cats: "Aucune catégorie suivie pour l'instant. Cliquez sur le cœur d'une catégorie dans Parcourir pour l'ajouter.",
+  set_nvidia_drs: "Profil NVIDIA G-SYNC automatique",
+  set_nvidia_drs_desc: "Configure automatiquement le profil NVIDIA « XtraPlus Desktop » (rafraîchissement fixe) pour éviter les saccades G-SYNC. Désactivez cette option si vous préférez gérer G-SYNC/V-Sync manuellement dans le Panneau NVIDIA ou Profile Inspector. Redémarrage requis.",
 };

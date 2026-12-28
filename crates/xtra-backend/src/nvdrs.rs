@@ -17,11 +17,15 @@
 pub enum NvDrsOutcome {
     /// Non-Windows or no NVIDIA driver (`nvapi64.dll` absent).
     NotNvidia,
+    /// Disabled by user preference (auto-profile management turned off).
+    Disabled,
     /// Executable is already registered with G-SYNC disabled in NVIDIA DRS.
     AlreadyPresent,
     /// Newly registered (or updated) & saved to NVIDIA DRS — caller may relaunch once
     /// so Electron's GPU process picks up the new driver profile immediately.
     Created { settings_applied: usize },
+    /// Existing `"XtraPlus Desktop"` profile was removed cleanly at user request.
+    Removed,
     /// Non-fatal failure (locked DB, older driver, etc.).
     Error(String),
 }
@@ -30,8 +34,10 @@ impl NvDrsOutcome {
     pub fn as_tag(&self) -> &'static str {
         match self {
             NvDrsOutcome::NotNvidia => "not_nvidia",
+            NvDrsOutcome::Disabled => "disabled",
             NvDrsOutcome::AlreadyPresent => "already_present",
             NvDrsOutcome::Created { .. } => "created",
+            NvDrsOutcome::Removed => "removed",
             NvDrsOutcome::Error(_) => "error",
         }
     }
@@ -40,6 +46,27 @@ impl NvDrsOutcome {
 #[cfg(not(windows))]
 pub fn ensure_nvidia_drs_profile(_exe_name: &str) -> NvDrsOutcome {
     NvDrsOutcome::NotNvidia
+}
+
+#[cfg(not(windows))]
+pub fn remove_nvidia_drs_profile(_exe_name: &str) -> NvDrsOutcome {
+    NvDrsOutcome::NotNvidia
+}
+
+#[cfg(windows)]
+pub fn remove_nvidia_drs_profile(exe_name: &str) -> NvDrsOutcome {
+    let trimmed = exe_name.trim();
+    if trimmed.is_empty() {
+        return NvDrsOutcome::AlreadyPresent;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "chrome.exe" | "msedge.exe" | "msedgewebview2.exe" | "brave.exe" | "firefox.exe"
+    ) {
+        return NvDrsOutcome::AlreadyPresent;
+    }
+    unsafe { remove_nvidia_drs_profile_win() }
 }
 
 #[cfg(windows)]
@@ -79,6 +106,7 @@ mod win_impl {
     const ID_DRS_SAVE_SETTINGS: u32 = 0xFCBC_7E14;
     const ID_DRS_FIND_PROFILE_BY_NAME: u32 = 0x7E4A_9A0B;
     const ID_DRS_CREATE_PROFILE: u32 = 0xCC17_6068;
+    const ID_DRS_DELETE_PROFILE: u32 = 0x1709_3206;
     const ID_DRS_FIND_APP_BY_NAME: u32 = 0xEEE5_66B2;
     const ID_DRS_CREATE_APP: u32 = 0x4347_A9DE;
     const ID_DRS_SET_SETTING: u32 = 0x577D_D202;
@@ -375,6 +403,72 @@ mod win_impl {
         outcome
     }
 
+    /// Removes ONLY our own `"XtraPlus Desktop"` NVIDIA DRS profile so users can manage
+    /// `XtraPlus-Desktop.exe` freely in NVIDIA Control Panel / Profile Inspector without collisions.
+    pub(super) unsafe fn remove_nvidia_drs_profile_win() -> NvDrsOutcome {
+        let dll_name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(dll_name.as_ptr());
+        if hmod.is_null() {
+            return NvDrsOutcome::NotNvidia;
+        }
+        let res = remove_with_module(hmod);
+        FreeLibrary(hmod);
+        res
+    }
+
+    unsafe fn remove_with_module(hmod: *mut c_void) -> NvDrsOutcome {
+        type DeleteProfileFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+
+        let qi_raw = GetProcAddress(hmod, b"nvapi_QueryInterface\0".as_ptr());
+        let Some(qi_ptr) = qi_raw else {
+            return NvDrsOutcome::NotNvidia;
+        };
+        let qi: QueryInterfaceFn = std::mem::transmute(qi_ptr);
+
+        let nv_init = load_nvfn!(qi, ID_INITIALIZE, InitFn);
+        let create_session = load_nvfn!(qi, ID_DRS_CREATE_SESSION, CreateSessionFn);
+        let destroy_session = load_nvfn!(qi, ID_DRS_DESTROY_SESSION, DestroySessionFn);
+        let load_settings = load_nvfn!(qi, ID_DRS_LOAD_SETTINGS, LoadSettingsFn);
+        let save_settings = load_nvfn!(qi, ID_DRS_SAVE_SETTINGS, SaveSettingsFn);
+        let find_profile = load_nvfn!(qi, ID_DRS_FIND_PROFILE_BY_NAME, FindProfileByNameFn);
+        let delete_profile = load_nvfn!(qi, ID_DRS_DELETE_PROFILE, DeleteProfileFn);
+
+        if nv_init() != NVAPI_OK {
+            return NvDrsOutcome::NotNvidia;
+        }
+
+        let mut session: *mut c_void = std::ptr::null_mut();
+        let st_sess = create_session(&mut session);
+        if st_sess != NVAPI_OK || session.is_null() {
+            return NvDrsOutcome::Error(format!("CreateSession={st_sess}"));
+        }
+
+        let outcome = (|| -> NvDrsOutcome {
+            let st_load = load_settings(session);
+            if st_load != NVAPI_OK {
+                return NvDrsOutcome::Error(format!("LoadSettings={st_load}"));
+            }
+            let prof_w = to_utf16_buf(PROFILE_NAME);
+            let mut h_prof: *mut c_void = std::ptr::null_mut();
+            let st_fp = find_profile(session, prof_w.as_ptr(), &mut h_prof);
+            if st_fp != NVAPI_OK || h_prof.is_null() {
+                return NvDrsOutcome::AlreadyPresent;
+            }
+            let st_del = delete_profile(session, h_prof);
+            if st_del != NVAPI_OK {
+                return NvDrsOutcome::Error(format!("DeleteProfile={st_del}"));
+            }
+            let st_save = save_settings(session);
+            if st_save != NVAPI_OK {
+                return NvDrsOutcome::Error(format!("SaveSettings={st_save}"));
+            }
+            NvDrsOutcome::Removed
+        })();
+
+        destroy_session(session);
+        outcome
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -389,4 +483,4 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-use win_impl::ensure_nvidia_drs_profile_win;
+use win_impl::{ensure_nvidia_drs_profile_win, remove_nvidia_drs_profile_win};

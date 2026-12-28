@@ -659,6 +659,9 @@ function emitToWindow(win, event, payload) {
 function emitToAll(event, payload) {
   emitToWindow(mainWindow, event, payload);
   emitToWindow(pipWindow, event, payload);
+  for (const entry of popoutWindows.values()) {
+    if (entry && entry.win) emitToWindow(entry.win, event, payload);
+  }
 }
 
 function connectBackendEvents() {
@@ -2929,15 +2932,59 @@ app.whenReady().then(async () => {
       callback({});
     }
   );
+  const isClipCdnHost = (rawUrl) => {
+    try {
+      const h = new URL(rawUrl).hostname.toLowerCase();
+      return (
+        h.endsWith('.twitchcdn.net') ||
+        h.endsWith('.twitch.tv') ||
+        h.endsWith('.cloudfront.net') ||
+        h.endsWith('.akamaized.net') ||
+        h.endsWith('.ttvnw.net')
+      );
+    } catch (_) {
+      return false;
+    }
+  };
   session.defaultSession.webRequest.onHeadersReceived(
-    { urls: ['https://static-cdn.jtvnw.net/previews-ttv/live_user_*'] },
+    {
+      urls: [
+        'https://static-cdn.jtvnw.net/previews-ttv/live_user_*',
+        'https://*.twitchcdn.net/*',
+        'https://*.twitch.tv/*',
+        'https://*.cloudfront.net/*',
+        'https://*.akamaized.net/*',
+        'https://*.ttvnw.net/*',
+      ],
+    },
     (details, callback) => {
-      if (details.statusCode >= 300 && details.statusCode < 400 && details.responseHeaders) {
-        for (const [k, vals] of Object.entries(details.responseHeaders)) {
-          if (k.toLowerCase() === 'location' && Array.isArray(vals) && vals.some((v) => isTwitchPlaceholderUrl(v))) {
-            return callback({ cancel: true });
+      if (details.url.startsWith('https://static-cdn.jtvnw.net/previews-ttv/live_user_')) {
+        if (details.statusCode >= 300 && details.statusCode < 400 && details.responseHeaders) {
+          for (const [k, vals] of Object.entries(details.responseHeaders)) {
+            if (k.toLowerCase() === 'location' && Array.isArray(vals) && vals.some((v) => isTwitchPlaceholderUrl(v))) {
+              return callback({ cancel: true });
+            }
           }
         }
+        return callback({});
+      }
+      // Allow WebAudio (Audio Normalization / 200% Volume Boost) to read audio from direct Twitch Clip MP4s
+      // by injecting strict same-app CORS headers on media responses from Twitch's clip CDNs.
+      if (
+        (details.resourceType === 'media' || /\.mp4(\?|$)/i.test(details.url)) &&
+        details.statusCode >= 200 &&
+        details.statusCode < 400 &&
+        isClipCdnHost(details.url)
+      ) {
+        const headers = { ...(details.responseHeaders || {}) };
+        for (const k of Object.keys(headers)) {
+          const lk = k.toLowerCase();
+          if (lk === 'access-control-allow-origin' || lk === 'access-control-allow-credentials') {
+            delete headers[k];
+          }
+        }
+        headers['Access-Control-Allow-Origin'] = ['xtra://app'];
+        return callback({ responseHeaders: headers });
       }
       callback({});
     }

@@ -10766,6 +10766,35 @@ html[data-theme="light"] .search-tab.active { color: var(--accent); }
 .game-card:hover .card-hide-cat-btn,
 .stream-card:hover .card-hide-cat-btn { opacity: 1; }
 .card-hide-cat-btn:hover { background: rgba(239, 68, 68, 0.9); color: #fff; }
+.card-follow-cat-btn {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  width: 26px;
+  height: 26px;
+  border-radius: 99px;
+  background: rgba(14, 14, 18, 0.84);
+  color: #e4e4ec;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  z-index: 6;
+}
+.game-card:hover .card-follow-cat-btn,
+.card-follow-cat-btn.followed { opacity: 1; }
+.card-follow-cat-btn:hover { background: rgba(145, 70, 255, 0.92); color: #fff; border-color: rgba(255, 255, 255, 0.3); }
+.card-follow-cat-btn.followed { background: rgba(145, 70, 255, 0.9); color: #fff; border-color: rgba(255, 255, 255, 0.25); }
+.game-card-local-pill {
+  position: absolute;
+  bottom: 58px;
+  left: 7px;
+  z-index: 5;
+  pointer-events: none;
+}
 
 /* Twitch-Guard Chat Extras (Reversed, Red Mentions, BOT Badge, Hover Thread Card) */
 .chat-messages.reversed {

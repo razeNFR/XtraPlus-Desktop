@@ -344,6 +344,9 @@ pub struct PlayerConfig {
     /// Desktop Auto Picture-in-Picture mode: "off" (default) | "minimize" | "blur"
     #[serde(default = "default_auto_pip_mode")]
     pub auto_pip_mode: String,
+    /// Automatically manage the "XtraPlus Desktop" NVIDIA DRS profile (disables G-SYNC on the app to prevent stutter; ON by default)
+    #[serde(default = "default_true")]
+    pub nvidia_drs_profile_enabled: bool,
 }
 
 impl Default for PlayerConfig {
@@ -391,6 +394,7 @@ impl Default for PlayerConfig {
             multistream_quality_profile: default_ms_quality_profile(),
             multistream_custom_caps: default_ms_custom_caps(),
             auto_pip_mode: default_auto_pip_mode(),
+            nvidia_drs_profile_enabled: true,
         }
     }
 }

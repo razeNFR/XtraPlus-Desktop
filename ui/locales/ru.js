@@ -1574,4 +1574,11 @@ export default {
   chat_viewers_loading: "Загрузка зрителей…",
   set_ch_resume_copy: "Возобновлять прокрутку после копирования",
   set_ch_resume_copy_desc: "Автоматически возобновляет прокрутку чата после копирования сообщения.",
+  tt_follow_category: "Отслеживать категорию",
+  tt_unfollow_category: "Не отслеживать категорию",
+  toast_cat_followed: "Категория добавлена: {cat}",
+  toast_cat_unfollowed: "Категория удалена: {cat}",
+  empty_no_followed_cats: "Пока нет отслеживаемых категорий. Нажмите на сердечко у любой категории в разделе «Обзор».",
+  set_nvidia_drs: "Автопрофиль NVIDIA G-SYNC",
+  set_nvidia_drs_desc: "Автоматически настраивает профиль NVIDIA «XtraPlus Desktop» (фиксированная частота), чтобы избежать подтормаживаний G-SYNC. Отключите, если хотите настроить G-SYNC/V-Sync вручную в Панели NVIDIA или Profile Inspector. Требуется перезапуск.",
 };

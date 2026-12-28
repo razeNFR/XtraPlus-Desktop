@@ -152,6 +152,7 @@ const state = {
   _nativeFsPendingUntil: 0,
   compatRenderActiveAtBoot: false,
   compatRenderModeAtBoot: 'off',
+  nvidiaDrsEnabledAtBoot: true,
   inTray: false,
   _watchTickPending: null,
   _watchTickLastFlushAt: 0,
@@ -270,7 +271,12 @@ const state = {
     emitTimer: null,
     watchdogTimer: null,
   },
-  followingTab: 'live',       // 'live' | 'channels'
+  followingTab: 'live',       // 'live' | 'vods' | 'clips' | 'channels' | 'categories' | 'continue'
+  followedGames: [],
+  followedGamesLoaded: false,
+  followedGamesSort: 'viewers_desc',
+  _followedGamesInFlight: null,
+  browseCategoryId: '',
   lastNonWatchView: 'dashboard', // Restored when clicking Mini or Close X so we return to the previous page
   activeVodMeta: null,        // { id, seek_previews_url, direct_url } for clean DMCA toggle reload
   docPipWindow: null,
@@ -721,6 +727,7 @@ async function init() {
   mountStaticIcons();
   const boot = await invoke('get_bootstrap');
   state.config = boot.config;
+  state.nvidiaDrsEnabledAtBoot = boot.config?.player?.nvidia_drs_profile_enabled !== false;
   const bootVol = Number(boot.config?.player?.volume_percent);
   if (Number.isFinite(bootVol) && bootVol > 0) {
     state.lastNonZeroVolume = bootVol;
@@ -829,13 +836,25 @@ async function init() {
         loadStream: async (nextStream, opts = {}) => {
           if (!nextStream || !nextStream.channel_login) return;
           if (opts?.fastHandoff) state._fastHandoffNext = true;
-          await openStream(nextStream, { bypassPopoutCheck: true, bypassTabCheck: true });
+          await openStream(nextStream, {
+            bypassPopoutCheck: true,
+            bypassTabCheck: true,
+            preserveAudio: opts?.preserveAudio || null,
+          });
           notifyTabMetaToParent();
         },
         loadVod: async (nextVod) => {
           if (!nextVod) return;
           await openVod(nextVod);
           notifyTabMetaToParent();
+        },
+        loadClip: async (nextClip) => {
+          if (!nextClip) return;
+          await openClip(nextClip);
+          notifyTabMetaToParent();
+        },
+        onAuthUpdated: (accounts, nextConfig) => {
+          handleAccountSwitchInWatchWindow(accounts, nextConfig);
         },
         setMuted: (muted) => {
           const want = Boolean(muted);
@@ -1019,6 +1038,9 @@ async function init() {
     if (IS_TAB_WINDOW && sess.kind === 'vod' && sess.vod) {
       await openVod(sess.vod);
       notifyTabMetaToParent();
+    } else if (IS_TAB_WINDOW && sess.kind === 'clip' && sess.clip) {
+      await openClip(sess.clip);
+      notifyTabMetaToParent();
     } else {
       const targetStream = sess.stream || {
         stream_id: '',
@@ -1033,7 +1055,15 @@ async function init() {
         avatar_url: sess.avatar_url || '',
         is_live: sess.is_live !== false,
       };
-      await openStream(targetStream, { bypassPopoutCheck: true, bypassTabCheck: true });
+      const tabInitPreserveAudio =
+        typeof sess.initial_volume === 'number'
+          ? { muted: Boolean(sess.initial_muted), volume: sess.initial_volume }
+          : null;
+      await openStream(targetStream, {
+        bypassPopoutCheck: true,
+        bypassTabCheck: true,
+        preserveAudio: tabInitPreserveAudio,
+      });
       if (sess.audio_only) {
         setAudioOnlyMode(true);
       }
@@ -1067,6 +1097,7 @@ async function init() {
   loadTopStreams();
   loadTopGames();
   loadFollowedLive();
+  loadFollowedGames(false);
   loadSidebarExtras();
   loadMultiGroups();
   if (getActiveAccount()) {
@@ -3374,20 +3405,24 @@ async function unhideChannelByLogin(channelLogin) {
   refreshViewsAfterHideFilterChange();
 }
 
-async function openBrowseCategory(gameName, boxArtUrl = '') {
+async function openBrowseCategory(gameName, boxArtUrl = '', gameId = '') {
   if (IS_TAB_WINDOW) {
     getTabParentBridge()?.actionToMain(TAB_ID, {
       action: 'browse_category',
       name: gameName,
       box_art_url: boxArtUrl || '',
+      game_id: gameId || '',
     });
     return;
   }
   stopCardHoverPreview();
   state.browseCategory = gameName;
-  const knownGame = state.topGames.find((g) => g.name.toLowerCase() === (gameName || '').toLowerCase());
+  const knownGame =
+    (state.topGames || []).find((g) => g.name.toLowerCase() === (gameName || '').toLowerCase()) ||
+    (state.followedGames || []).find((g) => g.name.toLowerCase() === (gameName || '').toLowerCase());
   const art = boxArtUrl || knownGame?.box_art_url || '';
   state.browseCategoryArt = art;
+  state.browseCategoryId = gameId || knownGame?.id || '';
 
   navigate('browse');
   $('browseRootHeader').classList.add('hidden');
@@ -3403,6 +3438,10 @@ async function openBrowseCategory(gameName, boxArtUrl = '') {
     artEl.classList.remove('hidden');
   } else {
     artEl.classList.add('hidden');
+  }
+  updateBrowseCategoryFollowButton();
+  if (!state.followedGamesLoaded) {
+    loadFollowedGames(false).catch(() => {});
   }
   $('browseLangSelect').value = state.langFilter;
   $('browseSortSelect').value = state.sortFilter;
@@ -3483,24 +3522,195 @@ async function loadMoreBrowseCategoryStreams() {
   }
 }
 
-function buildGameCardEl(g) {
+function isGameFollowed(gameName, gameId = '') {
+  const lowName = String(gameName || '').trim().toLowerCase();
+  const cleanId = String(gameId || '').trim();
+  return (state.followedGames || []).some((g) => {
+    if (cleanId && !cleanId.startsWith('name:') && g.id && String(g.id) === cleanId) return true;
+    return lowName && String(g.name || '').trim().toLowerCase() === lowName;
+  });
+}
+
+function updateBrowseCategoryFollowButton() {
+  const btn = $('btnFollowBrowseCat');
+  if (!btn) return;
+  if (!state.browseCategory) {
+    btn.classList.add('hidden');
+    return;
+  }
+  const followed = isGameFollowed(state.browseCategory, state.browseCategoryId);
+  btn.classList.remove('hidden');
+  btn.classList.toggle('followed', followed);
+  btn.innerHTML = Icons.heart(17, followed);
+  btn.title = followed ? t('tt_unfollow_category') : t('tt_follow_category');
+}
+
+function syncGameCardFollowHearts() {
+  document.querySelectorAll('.game-card[data-game]').forEach((card) => {
+    const btn = card.querySelector('.card-follow-cat-btn');
+    if (!btn) return;
+    const followed = isGameFollowed(card.dataset.game, card.dataset.gameId || '');
+    btn.classList.toggle('followed', followed);
+    btn.innerHTML = Icons.heart(13, followed);
+    btn.title = followed ? t('tt_unfollow_category') : t('tt_follow_category');
+  });
+}
+
+async function loadFollowedGames(force = false) {
+  if (!force && state._followedGamesInFlight) return state._followedGamesInFlight;
+  const grid = $('followingCategoriesGrid');
+  if (grid && !state.followedGamesLoaded && state.view === 'following' && state.followingTab === 'categories') {
+    grid.innerHTML = renderSkeletonCardsHtml(8);
+  }
+  const job = (async () => {
+    try {
+      const list = await invoke('fetch_followed_games');
+      state.followedGames = Array.isArray(list) ? list : [];
+      state.followedGamesLoaded = true;
+      if ($('ftCountCategories')) {
+        $('ftCountCategories').textContent = String(
+          state.followedGames.filter((g) => !isCategoryHidden(g.name)).length
+        );
+      }
+      updateBrowseCategoryFollowButton();
+      syncGameCardFollowHearts();
+      if (state.view === 'following' && state.followingTab === 'categories') {
+        renderFollowingCategoriesGrid();
+      }
+    } catch (_) {
+      if (state.view === 'following' && state.followingTab === 'categories') {
+        renderFollowingCategoriesGrid();
+      }
+    } finally {
+      state._followedGamesInFlight = null;
+    }
+  })();
+  state._followedGamesInFlight = job;
+  return job;
+}
+
+async function toggleFollowGame(game) {
+  const name = String(game?.name || '').trim();
+  const id = String(game?.id || '').trim();
+  const art = String(game?.box_art_url || '').trim();
+  if (!name && !id) return;
+  const wasFollowed = isGameFollowed(name, id);
+  const want = !wasFollowed;
+  try {
+    const res = await invoke('toggle_follow_game', {
+      gameId: id,
+      gameName: name,
+      boxArtUrl: art,
+      follow: want,
+    });
+    const resId = res?.game_id || id;
+    const resName = res?.game_name || name;
+    const resArt = res?.box_art_url || art;
+    if (want) {
+      if (!isGameFollowed(resName, resId)) {
+        state.followedGames = [
+          {
+            id: resId,
+            name: resName,
+            slug: game?.slug || '',
+            viewers_count: Number(game?.viewers_count) || 0,
+            channels_count: Number(game?.channels_count) || 0,
+            box_art_url: resArt,
+            tags: game?.tags || [],
+            following_twitch: Boolean(res?.following_twitch),
+            local_only: Boolean(res?.following_local),
+          },
+          ...(state.followedGames || []),
+        ];
+      }
+      showToast(t('toast_cat_followed', { cat: resName }));
+    } else {
+      const low = resName.toLowerCase();
+      state.followedGames = (state.followedGames || []).filter(
+        (g) =>
+          !(
+            (resId && !resId.startsWith('name:') && String(g.id) === String(resId)) ||
+            String(g.name || '').toLowerCase() === low
+          )
+      );
+      showToast(t('toast_cat_unfollowed', { cat: resName }));
+    }
+    if ($('ftCountCategories')) {
+      $('ftCountCategories').textContent = String(
+        (state.followedGames || []).filter((g) => !isCategoryHidden(g.name)).length
+      );
+    }
+    updateBrowseCategoryFollowButton();
+    syncGameCardFollowHearts();
+    if (state.view === 'following' && state.followingTab === 'categories') {
+      renderFollowingCategoriesGrid();
+    }
+    if (want) {
+      loadFollowedGames(true).catch(() => {});
+    }
+  } catch (err) {
+    showToast(t('toast_follow_err', { err }));
+  }
+}
+
+function renderFollowingCategoriesGrid() {
+  const grid = $('followingCategoriesGrid');
+  if (!grid) return;
+  const list = (state.followedGames || []).filter((g) => !isCategoryHidden(g.name));
+  if ($('ftCountCategories')) $('ftCountCategories').textContent = String(list.length);
+  if (!state.followedGamesLoaded && state._followedGamesInFlight) {
+    grid.innerHTML = renderSkeletonCardsHtml(8);
+    return;
+  }
+  if (!list.length) {
+    grid.innerHTML = `<div style="color:var(--muted);padding:12px 0;grid-column:1/-1">${escapeHtml(t('empty_no_followed_cats'))}</div>`;
+    return;
+  }
+  const sort = state.followedGamesSort || 'viewers_desc';
+  const sorted = [...list].sort((a, b) => {
+    if (sort === 'alpha') {
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    }
+    const dv = (Number(b.viewers_count) || 0) - (Number(a.viewers_count) || 0);
+    return dv !== 0 ? dv : String(a.name || '').localeCompare(String(b.name || ''));
+  });
+  grid.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (const g of sorted) {
+    frag.appendChild(buildGameCardEl(g, { showLocalBadge: Boolean(g.local_only && getActiveAccount()) }));
+  }
+  grid.appendChild(frag);
+}
+
+function buildGameCardEl(g, opts = {}) {
   const card = document.createElement('div');
   card.className = 'game-card';
   card.dataset.game = g.name;
+  if (g.id) card.dataset.gameId = String(g.id);
+  const followed = isGameFollowed(g.name, g.id || '');
+  const locBadge = opts?.showLocalBadge
+    ? `<span class="local-follow-pill game-card-local-pill" title="${escapeHtml(t('local_follow_badge_tip'))}">${escapeHtml(t('local_follow_badge'))}</span>`
+    : '';
   card.innerHTML = `
+    <button type="button" class="card-follow-cat-btn ${followed ? 'followed' : ''}" title="${escapeHtml(followed ? t('tt_unfollow_category') : t('tt_follow_category'))}">${Icons.heart(13, followed)}</button>
     <button type="button" class="card-hide-cat-btn" data-hide-cat="${escapeHtml(g.name)}" title="${escapeHtml(t('tt_hide_category', { cat: g.name }))}">${Icons.eyeOff(13)}</button>
     <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" alt="" />
+    ${locBadge}
     <div class="game-info">
       <div class="game-name">${escapeHtml(g.name)}</div>
       <div class="game-viewers">${escapeHtml(t('unit_viewers', { n: fmtCompact(g.viewers_count) }))}</div>
     </div>`;
+  card.querySelector('.card-follow-cat-btn').onclick = (e) => {
+    e.stopPropagation();
+    toggleFollowGame(g);
+  };
   card.querySelector('.card-hide-cat-btn').onclick = (e) => {
     e.stopPropagation();
     hideCategoryByName(g.name);
   };
   card.onclick = () => {
     const img = card.querySelector('.game-art');
-    openBrowseCategory(g.name, img ? img.src : '');
+    openBrowseCategory(g.name, img ? img.src : '', g.id || '');
   };
   return card;
 }
@@ -5509,6 +5719,11 @@ function renderFollowingPage() {
     }
   }
   if ($('ftCountChannels')) $('ftCountChannels').textContent = String(allChannels.length);
+  if ($('ftCountCategories')) {
+    $('ftCountCategories').textContent = String(
+      (state.followedGames || []).filter((g) => !isCategoryHidden(g.name)).length
+    );
+  }
   if ($('ftCountContinue')) $('ftCountContinue').textContent = String((state.viewedVods || []).length);
 
   const tab = state.followingTab || 'live';
@@ -5519,14 +5734,21 @@ function renderFollowingPage() {
   $('followingVodsWrap')?.classList.toggle('hidden', tab !== 'vods');
   $('followingClipsWrap')?.classList.toggle('hidden', tab !== 'clips');
   $('followingChannelsWrap')?.classList.toggle('hidden', tab !== 'channels');
+  $('followingCategoriesWrap')?.classList.toggle('hidden', tab !== 'categories');
   $('followingContinueWrap')?.classList.toggle('hidden', tab !== 'continue');
 
+  if (!state.followedGamesLoaded && !state._followedGamesInFlight) {
+    loadFollowedGames(false);
+  }
   if (tab === 'continue') {
     loadContinueWatchingVods(false);
   } else if (tab === 'vods') {
     loadFollowingVods(false);
   } else if (tab === 'clips') {
     loadFollowingClips(false);
+  } else if (tab === 'categories') {
+    if (!state.followedGamesLoaded) loadFollowedGames(false);
+    renderFollowingCategoriesGrid();
   }
 
   // Silently preload VOD & Clips once full Twitch follows are known (re-triggers if early load only saw local follows!)
@@ -7449,7 +7671,7 @@ async function refreshActiveStreamMeta() {
   } catch (_) {}
 }
 
-async function openByLogin(login, displayName, avatarUrl = '') {
+async function openByLogin(login, displayName, avatarUrl = '', opts = {}) {
   const clean = (login || '').trim().toLowerCase();
   if (!clean) return;
   let fresh = null;
@@ -7460,7 +7682,7 @@ async function openByLogin(login, displayName, avatarUrl = '') {
     apiFailed = true;
   }
   if (fresh && fresh.is_live) {
-    openStream(fresh);
+    openStream(fresh, opts);
     return;
   }
   if (!apiFailed) {
@@ -7483,7 +7705,7 @@ async function openByLogin(login, displayName, avatarUrl = '') {
     thumbnail_url: '',
     avatar_url: avatarUrl || findKnownAvatar(clean) || '',
     is_live: true,
-  });
+  }, opts);
 }
 
 async function openStream(stream, opts = {}) {
@@ -7511,12 +7733,19 @@ async function openStream(stream, opts = {}) {
     }
     const targetTab = getPrimaryActiveStreamTab();
     if (targetTab) {
-      replaceStreamTab(targetTab.id, stream, { fastHandoff: Boolean(state._fastHandoffNext) });
+      replaceStreamTab(targetTab.id, stream, {
+        fastHandoff: Boolean(state._fastHandoffNext),
+        preserveAudio: opts?.preserveAudio || null,
+      });
       state._fastHandoffNext = false;
       activateStreamTab(targetTab.id);
       return;
     }
-    openStreamInNewTab(stream, { background: false, fastHandoff: Boolean(state._fastHandoffNext) });
+    openStreamInNewTab(stream, {
+      background: false,
+      fastHandoff: Boolean(state._fastHandoffNext),
+      preserveAudio: opts?.preserveAudio || null,
+    });
     state._fastHandoffNext = false;
     return;
   }
@@ -7644,9 +7873,16 @@ async function openStream(stream, opts = {}) {
   startHlsPlayback(url, false);
 
   // PRIORITY 2: Apply per-streamer mute & volume non-blocking + record open + connect chat
-  const skipSavedVol = IS_POPOUT_ONLY && typeof state.popoutSession?.initial_volume === 'number';
-  const skipSavedMute = IS_POPOUT_ONLY && typeof state.popoutSession?.initial_muted === 'boolean';
-  if (!skipSavedMute) {
+  const preservedAudio = opts?.preserveAudio && typeof opts.preserveAudio === 'object' ? opts.preserveAudio : null;
+  const skipSavedVol = Boolean(preservedAudio) || (IS_POPOUT_ONLY && typeof state.popoutSession?.initial_volume === 'number');
+  const skipSavedMute = Boolean(preservedAudio) || (IS_POPOUT_ONLY && typeof state.popoutSession?.initial_muted === 'boolean');
+  if (preservedAudio) {
+    state.userMuted = Boolean(preservedAudio.muted);
+    if (typeof preservedAudio.volume === 'number' && Number.isFinite(preservedAudio.volume)) {
+      state.config.player.volume_percent = preservedAudio.volume;
+      if (preservedAudio.volume > 0) state.lastNonZeroVolume = preservedAudio.volume;
+    }
+  } else if (!skipSavedMute) {
     state.userMuted = getSavedStreamerMuted(loginSnap);
   }
   if (state.config.player.per_streamer_volume && !skipSavedVol) {
@@ -9364,6 +9600,7 @@ async function setAudioOnlyMode(enabled, targetVideoHeight = null) {
 
 function startHlsPlayback(playlistUrl, isVod) {
   const video = $('mainVideo');
+  if (video && video.hasAttribute('crossorigin')) video.removeAttribute('crossorigin');
   const loader = $('videoLoader');
   const isAudioMode = Boolean(state.audioOnlyMode);
   // Keep Discord Rich Presence continuous while reloading stream (Swap <-> Swap+, Low Latency, Audio-Only)
@@ -11237,6 +11474,20 @@ function blurredAvatarPlaceholderHtml(avatar) {
 }
 
 async function openClip(clip) {
+  if (!IS_POPOUT_WINDOW && clip) {
+    if (state.msActive) {
+      exitMultiStream(false);
+      stopMainPlayer();
+    }
+    const targetTab = getPrimaryActiveStreamTab();
+    if (targetTab) {
+      replaceStreamTabWithClip(targetTab.id, clip);
+      activateStreamTab(targetTab.id);
+      return;
+    }
+    openClipInNewTab(clip, { background: false });
+    return;
+  }
   if (state.msActive) exitMultiStream(false);
   if (state.extPipActive) window.exitExternalPip?.(false);
   if (state.inMiniPlayer) undockFromMiniPlayer();
@@ -11312,8 +11563,14 @@ async function openClip(clip) {
     const video = $('mainVideo');
     $('videoLoader').classList.add('hidden');
     state.activeHlsUrl = mp4Url;
+    if (safeVolume(state.config?.player?.volume_percent) > 0) {
+      state.userMuted = false;
+    }
+    // Required so WebAudio (Audio Normalization / >100% Volume Boost) does not silence cross-origin Twitch Clip MP4s
+    video.crossOrigin = 'anonymous';
     video.src = mp4Url;
     applyAudioSettings();
+    if (IS_TAB_WINDOW) notifyTabMetaToParent();
     video.play().catch(() => {});
   } catch (e) {
     showToast(t('toast_clip_play_err', { err: e }));
@@ -14682,8 +14939,16 @@ function showActiveRaidBanner(raid, autoGo = false) {
       </div>`;
     $('btnRaidJoinNow').onclick = () => {
       const target = state.activeRaid;
+      const raidAudio = {
+        muted: Boolean(state.userMuted),
+        volume: safeVolume(state.config?.player?.volume_percent),
+      };
       clearActiveRaidBanner();
-      if (target) openByLogin(target.target_login, target.target_display_name);
+      if (target) {
+        openByLogin(target.target_login, target.target_display_name, target.target_avatar_url || '', {
+          preserveAudio: raidAudio,
+        });
+      }
     };
     $('btnRaidCancel').onclick = () => {
       if (state.activeRaid) state.activeRaid.dismissed = true;
@@ -14702,8 +14967,14 @@ function showActiveRaidBanner(raid, autoGo = false) {
       state.activeRaid.remaining--;
       if (state.activeRaid.remaining <= 0) {
         const target = state.activeRaid;
+        const raidAudio = {
+          muted: Boolean(state.userMuted),
+          volume: safeVolume(state.config?.player?.volume_percent),
+        };
         clearActiveRaidBanner();
-        openByLogin(target.target_login, target.target_display_name);
+        openByLogin(target.target_login, target.target_display_name, target.target_avatar_url || '', {
+          preserveAudio: raidAudio,
+        });
       } else {
         renderBanner();
       }
@@ -22447,6 +22718,7 @@ function buildSettingsSearchIndex() {
     { key: 'buf_preset', cat: 'player', sub: 'advanced', title: t('set_custom_buf_target'), desc: t('set_custom_buf_target_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'native_fs', cat: 'player', sub: 'advanced', title: t('set_native_fs'), desc: t('set_native_fs_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'compat_render', cat: 'player', sub: 'advanced', title: t('set_compat_render'), desc: t('set_compat_render_desc'), crumb: crumb('player', 'set_sub_advanced') },
+    { key: 'nvidia_drs', cat: 'player', sub: 'advanced', title: t('set_nvidia_drs'), desc: t('set_nvidia_drs_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'codecs', cat: 'player', sub: 'advanced', title: t('set_pl_codecs_title'), desc: t('set_pl_codecs_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'sub_vod', cat: 'player', sub: 'advanced', title: t('set_sub_vod'), desc: t('set_sub_vod_desc'), crumb: crumb('player', 'set_sub_advanced') },
     { key: 'dmca', cat: 'player', sub: 'advanced', title: t('set_dmca'), desc: t('set_dmca_desc'), crumb: crumb('player', 'set_sub_advanced') },
@@ -23902,6 +24174,23 @@ function renderSettingsPane() {
             'compat_render'
           );
         })()}
+        ${(() => {
+          const curNv = c.player.nvidia_drs_profile_enabled !== false;
+          const bootNv = state.nvidiaDrsEnabledAtBoot !== false;
+          const needsRestart = curNv !== bootNv;
+          const ctrl = `<div style="display:flex;align-items:center;gap:10px">
+            ${needsRestart ? `<button type="button" id="btnRestartNvidiaDrs" class="btn primary small">${Icons.refresh(13)}<span>${escapeHtml(t('btn_restart_app'))}</span></button>` : ''}
+            <button type="button" id="setNvidiaDrsToggle" class="switch ${curNv ? 'on' : ''}"></button>
+          </div>`;
+          return settingRow(
+            Icons.gpu(15),
+            'tone-green',
+            escapeHtml(t('set_nvidia_drs')),
+            escapeHtml(t('set_nvidia_drs_desc')),
+            ctrl,
+            'nvidia_drs'
+          );
+        })()}
       </div>
 
       <div class="settings-group">
@@ -24020,6 +24309,20 @@ function renderSettingsPane() {
     }
     $('btnRestartCompatRender')?.addEventListener('click', () => {
       invoke('relaunch_app').catch(() => {});
+    });
+    $('btnRestartNvidiaDrs')?.addEventListener('click', () => {
+      invoke('relaunch_app').catch(() => {});
+    });
+    $('setNvidiaDrsToggle')?.addEventListener('click', async () => {
+      const next = !(c.player.nvidia_drs_profile_enabled !== false);
+      c.player.nvidia_drs_profile_enabled = next;
+      try {
+        await invoke('set_nvidia_drs_enabled', { enabled: next });
+      } catch (_) {}
+      if (next !== (state.nvidiaDrsEnabledAtBoot !== false)) {
+        showToast(t('toast_restart_required'));
+      }
+      renderSettingsPane();
     });
     $('setCompatRenderMode')?.addEventListener('change', async (e) => {
       const next = ['off', 'no_overlays', 'opengl'].includes(e.target.value) ? e.target.value : 'off';
@@ -28698,6 +29001,8 @@ function bindTauriEvents() {
     state.followedLive = [];
     state.followedLiveLoaded = false;
     state.followedOffline = [];
+    state.followedGames = [];
+    state.followedGamesLoaded = false;
     state.coStreamMap = {};
     state.activeDrops = [];
     state.whisperThreads = [];
@@ -28705,11 +29010,28 @@ function bindTauriEvents() {
     if (!getActiveAccount()) {
       state.dashboard = null;
     }
+
+    if (IS_POPOUT_ONLY) {
+      handleAccountSwitchInWatchWindow(state.accounts, state.config);
+      return;
+    }
+
+    // Forward account switch to ALL open Stream Tab iframes so their chats reconnect immediately with the new account!
+    for (const tb of state.streamTabs || []) {
+      try {
+        tb.iframe?.contentWindow?.__xtraTabApi?.onAuthUpdated?.(state.accounts, state.config);
+      } catch (_) {}
+    }
+    if (!state.isVod && state.chatChannelLogin) {
+      handleAccountSwitchInWatchWindow(state.accounts, state.config);
+    }
+
     updateTopbarAccount();
     updateCodeTvHint();
     renderSidebarFollows();
     renderContinueWatchingGrid();
     loadFollowedLive();
+    loadFollowedGames(true);
     loadSidebarExtras();
     if (getActiveAccount()) loadContinueWatchingVods(true);
     refreshGlobalDrops(state.chatChannelLogin || '');
@@ -30063,6 +30385,18 @@ function bindEvents() {
     state.followingChannelsQuery = e.target.value;
     renderFollowingPage();
   });
+  $('followingCategoriesSort')?.addEventListener('change', (e) => {
+    state.followedGamesSort = e.target.value;
+    renderFollowingCategoriesGrid();
+  });
+  $('btnFollowBrowseCat')?.addEventListener('click', () => {
+    if (!state.browseCategory) return;
+    toggleFollowGame({
+      id: state.browseCategoryId || '',
+      name: state.browseCategory,
+      box_art_url: state.browseCategoryArt || '',
+    });
+  });
   $('followingContinueSort')?.addEventListener('change', (e) => {
     state.followingContinueSort = e.target.value;
     renderContinueWatchingGrid();
@@ -30085,7 +30419,12 @@ function bindEvents() {
   $('btnRefreshFollowingPage').onclick = () =>
     runAnimatedRefresh($('btnRefreshFollowingPage'), async () => {
       // First refresh followed channels cleanly so VOD/Clip fetchers see the full up-to-date list without racing!
-      await Promise.all([loadFollowedLive(), loadSidebarExtras(true), loadContinueWatchingVods(true)]);
+      await Promise.all([
+        loadFollowedLive(),
+        loadFollowedGames(true),
+        loadSidebarExtras(true),
+        loadContinueWatchingVods(true),
+      ]);
       if (state.followingTab === 'vods') {
         state._followingVodsLoading = false;
         const vg = $('followingVodsGrid');
@@ -35867,13 +36206,36 @@ function activateStreamTab(tabId) {
   showStreamTabStageFor(tabId);
 }
 
-function replaceStreamTab(tabId, stream, { fastHandoff = false } = {}) {
+function handleAccountSwitchInWatchWindow(accounts, nextConfig) {
+  state.accounts = Array.isArray(accounts) ? accounts : [];
+  if (state.config && nextConfig && typeof nextConfig === 'object') {
+    state.config.active_account_id = nextConfig.active_account_id ?? null;
+  }
+  state.chatIdentity = null;
+  state.chatIdentityError = '';
+  if (typeof closeChatIdentityPopover === 'function') closeChatIdentityPopover();
+  updateCodeTvHint();
+  if (!state.isVod && state.chatChannelLogin) {
+    const login = state.chatChannelLogin;
+    const isActiveMatch =
+      state.activeStream && (state.activeStream.channel_login || '').toLowerCase() === login;
+    const cid = isActiveMatch ? state.activeStream.channel_id || state.chatChannelId || '' : state.chatChannelId || '';
+    const displayName = isActiveMatch
+      ? state.activeStream.channel_name || login
+      : ($('chatHeaderTitle')?.textContent || '').replace(/^Chat · /, '') || login;
+    connectChatTo(login, cid, displayName);
+    refreshActiveFollowState();
+    refreshGlobalDrops(login);
+  }
+}
+
+function replaceStreamTab(tabId, stream, { fastHandoff = false, preserveAudio = null } = {}) {
   if (IS_POPOUT_WINDOW || !tabId || !stream || !stream.channel_login) return false;
   const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
   if (!tab) return false;
   const prevLogin = tab.channel_login;
   const login = String(stream.channel_login).trim().toLowerCase();
-  const savedMuted = getSavedStreamerMuted(login);
+  const savedMuted = preserveAudio ? Boolean(preserveAudio.muted) : getSavedStreamerMuted(login);
   tab.channel_login = login;
   tab.channel_name = stream.channel_name || login;
   tab.channel_id = stream.channel_id || '';
@@ -35902,7 +36264,43 @@ function replaceStreamTab(tabId, stream, { fastHandoff = false } = {}) {
   };
   const api = tab.iframe?.contentWindow?.__xtraTabApi;
   if (api && typeof api.loadStream === 'function') {
-    api.loadStream(stream, { fastHandoff }).catch(() => {});
+    api.loadStream(stream, { fastHandoff, preserveAudio }).catch(() => {});
+  }
+  if (prevLogin && prevLogin !== login) {
+    stopProxyChannelIfUnused(prevLogin);
+  }
+  renderTopbarStreamTabs();
+  renderMainNav();
+  syncDiscordRichPresence(true);
+  return true;
+}
+
+function replaceStreamTabWithClip(tabId, clip) {
+  if (IS_POPOUT_WINDOW || !tabId || !clip) return false;
+  const tab = (state.streamTabs || []).find((tb) => tb.id === tabId);
+  if (!tab) return false;
+  const prevLogin = tab.channel_login;
+  const login = String(clip.broadcaster_login || '').trim().toLowerCase();
+  tab.channel_login = login;
+  tab.channel_name = clip.broadcaster_name || login || 'Clip';
+  tab.channel_id = '';
+  tab.title = clip.title || '';
+  tab.game_name = clip.game_name || 'Clip';
+  tab.avatar_url = clip.broadcaster_avatar || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  tab.is_live = false;
+  tab.is_vod = true;
+  tab.muted = false;
+  tab.session = {
+    id: tab.id,
+    kind: 'clip',
+    channel_login: login,
+    channel_name: tab.channel_name,
+    initial_muted: false,
+    clip,
+  };
+  const api = tab.iframe?.contentWindow?.__xtraTabApi;
+  if (api && typeof api.loadClip === 'function') {
+    api.loadClip(clip).catch(() => {});
   }
   if (prevLogin && prevLogin !== login) {
     stopProxyChannelIfUnused(prevLogin);
@@ -35971,8 +36369,8 @@ function createStreamTabIframeEntry(session, { background = false } = {}) {
     game_name: session.game_name || '',
     title: session.title || '',
     viewer_count: Number(session.viewer_count) || 0,
-    is_live: session.kind === 'vod' ? false : session.is_live !== false,
-    is_vod: session.kind === 'vod',
+    is_live: session.kind === 'vod' || session.kind === 'clip' ? false : session.is_live !== false,
+    is_vod: session.kind === 'vod' || session.kind === 'clip',
     muted: Boolean(session.initial_muted),
     playing: false,
     ext_pip_active: false,
@@ -35994,7 +36392,7 @@ function createStreamTabIframeEntry(session, { background = false } = {}) {
   return tabId;
 }
 
-function openStreamInNewTab(stream, { background = false, fastHandoff = false } = {}) {
+function openStreamInNewTab(stream, { background = false, fastHandoff = false, preserveAudio = null } = {}) {
   if (IS_POPOUT_WINDOW || !stream || !stream.channel_login) return '';
   const login = String(stream.channel_login).trim().toLowerCase();
   if (!login) return '';
@@ -36008,7 +36406,7 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
   }
 
   const av = stream.avatar_url || state.avatarCache?.[login] || findKnownAvatar(login) || '';
-  const savedMuted = getSavedStreamerMuted(login);
+  const savedMuted = preserveAudio ? Boolean(preserveAudio.muted) : getSavedStreamerMuted(login);
   const tabId = createStreamTabIframeEntry(
     {
       kind: 'live',
@@ -36023,6 +36421,7 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
       is_live: stream.is_live !== false,
       fast_handoff: Boolean(fastHandoff),
       initial_muted: savedMuted,
+      initial_volume: preserveAudio && typeof preserveAudio.volume === 'number' ? preserveAudio.volume : undefined,
       start_in_background: Boolean(background),
       stream,
     },
@@ -36032,6 +36431,27 @@ function openStreamInNewTab(stream, { background = false, fastHandoff = false } 
     showToast(t('toast_tab_opened_bg', { name: stream.channel_name || login }));
   }
   return tabId;
+}
+
+function openClipInNewTab(clip, { background = false } = {}) {
+  if (IS_POPOUT_WINDOW || !clip) return '';
+  const login = String(clip.broadcaster_login || '').trim().toLowerCase();
+  const av = clip.broadcaster_avatar || state.avatarCache?.[login] || findKnownAvatar(login) || '';
+  return createStreamTabIframeEntry(
+    {
+      kind: 'clip',
+      channel_login: login,
+      channel_name: clip.broadcaster_name || login || 'Clip',
+      channel_id: '',
+      title: clip.title || '',
+      game_name: clip.game_name || 'Clip',
+      avatar_url: av,
+      is_live: false,
+      initial_muted: false,
+      clip,
+    },
+    { background }
+  );
 }
 
 function openVodInNewTab(vod, { background = false } = {}) {

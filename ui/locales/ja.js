@@ -1576,4 +1576,11 @@ export default {
   chat_viewers_loading: "視聴者を読み込み中…",
   set_ch_resume_copy: "コピー後にスクロールを再開",
   set_ch_resume_copy_desc: "メッセージをコピーすると一時停止中のチャットスクロールを自動で再開します。",
+  tt_follow_category: "カテゴリーをフォロー",
+  tt_unfollow_category: "カテゴリーのフォローを解除",
+  toast_cat_followed: "{cat} をフォローしました",
+  toast_cat_unfollowed: "{cat} のフォローを解除しました",
+  empty_no_followed_cats: "フォロー中のカテゴリーはまだありません。「探す」で任意のカテゴリーのハートをクリックしてフォローしてください。",
+  set_nvidia_drs: "NVIDIA G-SYNC プロファイル自動設定",
+  set_nvidia_drs_desc: "G-SYNC によるカクつきを防ぐため、XtraPlus Desktop の NVIDIA プロファイル（固定リフレッシュ）を自動設定します。NVIDIA コントロールパネルや Profile Inspector で手動管理したい場合はオフにしてください。再起動が必要です。",
 };

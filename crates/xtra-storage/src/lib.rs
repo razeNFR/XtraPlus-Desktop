@@ -591,6 +591,102 @@ impl Storage {
         Ok(())
     }
 
+    // --- Local Game / Category Follows ---
+    pub fn follow_game_local(
+        &self,
+        game_id: &str,
+        game_name: &str,
+        box_art_url: &str,
+    ) -> Result<()> {
+        let name_clean = game_name.trim();
+        let id_clean = game_id.trim();
+        let key = if !id_clean.is_empty() {
+            id_clean.to_string()
+        } else {
+            format!("name:{}", name_clean.to_lowercase())
+        };
+        if name_clean.is_empty() && id_clean.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+        // Clean up any legacy name-keyed row if we now have the real numeric Twitch game ID
+        if !id_clean.is_empty() && !name_clean.is_empty() {
+            let _ = conn.execute(
+                "DELETE FROM local_game_follows WHERE game_id != ?1 AND lower(game_name) = lower(?2)",
+                params![&key, name_clean],
+            );
+        }
+        conn.execute(
+            "INSERT INTO local_game_follows (game_id, game_name, box_art_url, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(game_id) DO UPDATE SET
+               game_name = CASE WHEN excluded.game_name != '' THEN excluded.game_name ELSE local_game_follows.game_name END,
+               box_art_url = CASE WHEN excluded.box_art_url != '' THEN excluded.box_art_url ELSE local_game_follows.box_art_url END",
+            params![&key, name_clean, box_art_url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn unfollow_game_local(&self, game_id: &str, game_name: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        let id_clean = game_id.trim();
+        let name_clean = game_name.trim();
+        if !id_clean.is_empty() {
+            conn.execute(
+                "DELETE FROM local_game_follows WHERE game_id = ?1",
+                params![id_clean],
+            )?;
+        }
+        if !name_clean.is_empty() {
+            conn.execute(
+                "DELETE FROM local_game_follows WHERE lower(game_name) = lower(?1)",
+                params![name_clean],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_local_game_follows(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT game_id, game_name, box_art_url FROM local_game_follows ORDER BY added_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn is_local_game_followed(&self, game_id: &str, game_name: &str) -> bool {
+        let conn = self.conn.lock();
+        let id_clean = game_id.trim();
+        let name_clean = game_name.trim();
+        if !id_clean.is_empty() {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM local_game_follows WHERE game_id = ?1",
+                    params![id_clean],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if found > 0 {
+                return true;
+            }
+        }
+        if !name_clean.is_empty() {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM local_game_follows WHERE lower(game_name) = lower(?1)",
+                    params![name_clean],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            return found > 0;
+        }
+        false
+    }
+
     pub fn toggle_favorite_channel(&self, login: &str) -> Result<bool> {
         let conn = self.conn.lock();
         let lower = login.to_lowercase();

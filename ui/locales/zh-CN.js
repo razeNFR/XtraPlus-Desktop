@@ -1576,4 +1576,11 @@ export default {
   chat_viewers_loading: "正在加载观众…",
   set_ch_resume_copy: "复制消息后恢复滚动",
   set_ch_resume_copy_desc: "复制聊天消息后自动恢复已暂停的聊天滚动。",
+  tt_follow_category: "关注分类",
+  tt_unfollow_category: "取消关注分类",
+  toast_cat_followed: "已关注 {cat}",
+  toast_cat_unfollowed: "已取消关注 {cat}",
+  empty_no_followed_cats: "暂无关注的分类。在“浏览”中点击任意分类上的心形图标即可关注。",
+  set_nvidia_drs: "自动 NVIDIA G-SYNC 配置文件",
+  set_nvidia_drs_desc: "自动配置 XtraPlus Desktop 的 NVIDIA 配置文件（固定刷新率）以防止 G-SYNC 卡顿。如果你想在 NVIDIA 控制面板或 Profile Inspector 中手动管理 G-SYNC/垂直同步，请关闭此项。需要重启。",
 };

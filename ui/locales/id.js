@@ -1601,4 +1601,11 @@ export default {
   chat_viewers_loading: "Memuat penonton…",
   set_ch_resume_copy: "Lanjutkan gulir setelah menyalin",
   set_ch_resume_copy_desc: "Otomatis melanjutkan gulir obrolan yang dijeda saat kamu menyalin pesan.",
+  tt_follow_category: "Ikuti kategori",
+  tt_unfollow_category: "Berhenti ikuti kategori",
+  toast_cat_followed: "Sekarang mengikuti {cat}",
+  toast_cat_unfollowed: "Berhenti mengikuti {cat}",
+  empty_no_followed_cats: "Belum ada kategori yang diikuti. Klik ikon hati pada kategori mana pun di Jelajah untuk mengikutinya.",
+  set_nvidia_drs: "Profil NVIDIA G-SYNC otomatis",
+  set_nvidia_drs_desc: "Mengatur profil NVIDIA XtraPlus Desktop (Fixed Refresh) secara otomatis untuk mencegah patah-patah G-SYNC. Matikan jika ingin mengatur G-SYNC/V-Sync secara manual di NVIDIA Control Panel atau Profile Inspector. Perlu mulai ulang.",
 };

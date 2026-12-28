@@ -1507,4 +1507,11 @@ export default {
   chat_viewers_loading: "Zuschauer werden geladen…",
   set_ch_resume_copy: "Scrollen nach dem Kopieren fortsetzen",
   set_ch_resume_copy_desc: "Setzt das pausierte Chat-Scrollen automatisch fort, sobald du eine Nachricht kopierst.",
+  tt_follow_category: "Kategorie folgen",
+  tt_unfollow_category: "Kategorie nicht mehr folgen",
+  toast_cat_followed: "Du folgst jetzt {cat}",
+  toast_cat_unfollowed: "{cat} entfolgt",
+  empty_no_followed_cats: "Noch keine gefolgten Kategorien. Klicke unter Durchsuchen auf das Herz einer Kategorie, um ihr zu folgen.",
+  set_nvidia_drs: "Automatisches NVIDIA G-SYNC-Profil",
+  set_nvidia_drs_desc: "Konfiguriert automatisch das NVIDIA-Profil „XtraPlus Desktop“ (Feste Bildwiederholrate), um G-SYNC-Ruckler zu verhindern. Deaktiviere dies, um G-SYNC/V-Sync manuell in der NVIDIA-Systemsteuerung oder im Profile Inspector zu verwalten. Neustart erforderlich.",
 };
