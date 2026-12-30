@@ -1645,4 +1645,6 @@ export default {
   dl_remux_done_toast: "Conversão para MP4 concluída: {title}",
   dl_remux_cancelled_toast: "Conversão cancelada (VOD mantido).",
   dl_resume_at: "Retomar em {time}",
+  set_center_player: "Centralizar o player verticalmente",
+  set_center_player_desc: "Centraliza o player de vídeo em toda a altura da tela ao abrir uma live (role para baixo para ver informações do canal, VODs e clipes).",
 };

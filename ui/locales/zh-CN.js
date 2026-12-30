@@ -1647,4 +1647,6 @@ export default {
   dl_remux_done_toast: "MP4 转换完成：{title}",
   dl_remux_cancelled_toast: "已取消转换（回放文件已保留）。",
   dl_resume_at: "从 {time} 继续播放",
+  set_center_player: "垂直居中显示播放器",
+  set_center_player_desc: "打开直播时将视频播放器在窗口全高内垂直居中显示（向下滚动可查看频道信息、回放和剪辑）。",
 };

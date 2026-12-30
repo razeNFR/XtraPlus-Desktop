@@ -1657,4 +1657,6 @@ export default {
   dl_remux_done_toast: "MP4 dönüştürme tamamlandı: {title}",
   dl_remux_cancelled_toast: "Dönüştürme iptal edildi (VOD korundu).",
   dl_resume_at: "{time} konumundan devam et",
+  set_center_player: "Oynatıcıyı dikey olarak ortala",
+  set_center_player_desc: "Yayın açıldığında video oynatıcıyı ekranın tam yüksekliğinde ortalar (kanal bilgileri, VOD ve klipler için aşağı kaydırın).",
 };

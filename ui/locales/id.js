@@ -1672,4 +1672,6 @@ export default {
   dl_remux_done_toast: "Konversi MP4 selesai: {title}",
   dl_remux_cancelled_toast: "Konversi dibatalkan (VOD tetap disimpan).",
   dl_resume_at: "Lanjutkan di {time}",
+  set_center_player: "Tengahkan pemutar secara vertikal",
+  set_center_player_desc: "Menampilkan pemutar video tepat di tengah tinggi layar saat membuka stream (gulir ke bawah untuk info channel, VOD, dan klip).",
 };

@@ -1334,6 +1334,28 @@ function mountStaticIcons() {
   $('btnRefreshHome').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   if ($('btnCustomizeHome')) $('btnCustomizeHome').innerHTML = `${Icons.sliders(14)}<span>${t('dash_customize')}</span>`;
   if ($('btnCustomizeFollowing')) $('btnCustomizeFollowing').innerHTML = `${Icons.sliders(14)}<span>${t('ftabs_customize_btn')}</span>`;
+  const ctabIcons = {
+    ABOUT: Icons.info(14),
+    ARCHIVE: Icons.film(14),
+    HIGHLIGHT: Icons.sparkles(14),
+    CLIPS: Icons.scissors(14),
+  };
+  document.querySelectorAll('[data-ctab-ico]').forEach((el) => {
+    const key = el.dataset.ctabIco;
+    if (ctabIcons[key]) el.innerHTML = ctabIcons[key];
+  });
+  const stabIcons = {
+    all: Icons.grid(14),
+    live: Icons.radio(14),
+    channels: Icons.users(14),
+    categories: Icons.compass(14),
+    videos: Icons.film(14),
+    tags: Icons.flag(14),
+  };
+  document.querySelectorAll('[data-stab-ico]').forEach((el) => {
+    const key = el.dataset.stabIco;
+    if (stabIcons[key]) el.innerHTML = stabIcons[key];
+  });
   if ($('followingCustHeadIco')) $('followingCustHeadIco').innerHTML = Icons.sliders(18);
   if ($('btnCloseFollowingCustomize')) $('btnCloseFollowingCustomize').innerHTML = Icons.x(15);
   if ($('vodDlHeadIco')) $('vodDlHeadIco').innerHTML = Icons.download(18);
@@ -1801,9 +1823,15 @@ function mixRgb(rgbA, rgbB, ratioB) {
   ];
 }
 
+function applyCenteredPlayerMode() {
+  const on = Boolean(state.config?.player?.center_player_vertically) && !state.msActive;
+  $('watchLayout')?.classList.toggle('player-centered', on);
+}
+
 function applyEnhancedSharpness() {
   const on = Boolean(state.config?.player?.enhanced_sharpness);
   $('videoStage')?.classList.toggle('enhanced-sharpness', on);
+  applyCenteredPlayerMode();
 }
 
 function getEffectiveCompatRenderMode() {
@@ -4830,7 +4858,7 @@ function buildStreamCardElement(s, container, streamsRef) {
   const cardTagsHtml = renderTagsPillsHtml(s.tags, 3, 'card-tag-pill');
   card.innerHTML = `
     <div class="thumb-wrap">
-      ${freshThumb ? `<img class="thumb-img" src="${escapeHtml(freshThumb)}" crossorigin="anonymous" loading="lazy" alt="" />` : blurredAvatarPlaceholderHtml(s.avatar_url || '')}
+      ${freshThumb ? `<img class="thumb-img" src="${escapeHtml(freshThumb)}" crossorigin="anonymous" loading="lazy" decoding="async" alt="" />` : blurredAvatarPlaceholderHtml(s.avatar_url || '')}
       <div class="thumb-badge-tl">
         ${s.is_live ? `<span class="badge-live">${escapeHtml(t('live_badge'))}</span>` : `<span class="badge-dark">${escapeHtml(t('offline'))}</span>`}
       </div>
@@ -4842,7 +4870,7 @@ function buildStreamCardElement(s, container, streamsRef) {
       ${uptime ? `<div class="thumb-badge-br"><span class="badge-dark">${uptime}</span></div>` : ''}
     </div>
     <div class="card-body">
-      ${s.avatar_url ? `<img class="card-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" alt="" />` : '<div class="card-avatar"></div>'}
+      ${s.avatar_url ? `<img class="card-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" decoding="async" alt="" />` : '<div class="card-avatar"></div>'}
       <div class="card-meta">
         <div class="card-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title || s.channel_name)}</div>
         <div class="card-channel">${fav ? `<span class="card-fav-star" title="${escapeHtml(t('fav_lbl'))}">${Icons.starFilled(12)}</span>` : ''}<span class="card-channel-name">${escapeHtml(s.channel_name)}</span></div>
@@ -10838,6 +10866,7 @@ function renderPlayerSettingsMenu() {
       <button class="ps-row" data-ps="sleep"><span>${escapeHtml(t('ps_sleep_timer'))}</span><span class="ps-val-wrap"><span>${escapeHtml(sleepValTxt)}</span>${Icons.chevronRight(14)}</span></button>
       <div class="ps-sep"></div>
       ${state.audioOnlyMode ? '' : `<button class="ps-row" id="psToggleSharpness"><span>${escapeHtml(t('ps_sharpness'))}</span><span class="ps-tw-switch ${state.config.player.enhanced_sharpness ? 'on' : ''}"></span></button>`}
+      ${state.audioOnlyMode || state.msActive ? '' : `<button class="ps-row" id="psToggleCenterPlayer"><span>${escapeHtml(t('set_center_player'))}</span><span class="ps-tw-switch ${state.config.player.center_player_vertically ? 'on' : ''}"></span></button>`}
       ${state.audioOnlyMode ? '' : `<button class="ps-row" id="psToggleLoupe"><span>${escapeHtml(t('ps_loupe'))}</span><span class="ps-tw-switch ${state.loupeEnabled ? 'on' : ''}"></span></button>`}
       <button class="ps-row" id="psToggleLowLatency"><span>${escapeHtml(t('ps_low_lat'))}</span><span class="ps-tw-switch ${llOn ? 'on' : ''}"></span></button>
       <button class="ps-row" id="psToggleNorm"><span>${escapeHtml(t('ps_norm'))}</span><span class="ps-tw-switch ${state.config.player.audio_compressor ? 'on' : ''}"></span></button>
@@ -10857,6 +10886,15 @@ function renderPlayerSettingsMenu() {
         await persistConfig();
         renderPlayerSettingsMenu();
         showToast(state.config.player.enhanced_sharpness ? t('toast_sharpness_on') : t('toast_sharpness_off'));
+      };
+    }
+    if ($('psToggleCenterPlayer')) {
+      $('psToggleCenterPlayer').onclick = async (e) => {
+        e.stopPropagation();
+        state.config.player.center_player_vertically = !Boolean(state.config.player.center_player_vertically);
+        applyCenteredPlayerMode();
+        await persistConfig();
+        renderPlayerSettingsMenu();
       };
     }
     if ($('psToggleLoupe')) {
@@ -12321,6 +12359,7 @@ function enterMultiStreamWith(extraStream = null, skipPicker = false) {
     window.exitExternalPip?.(false);
     clearActiveRaidBanner();
     state.msActive = true;
+    applyCenteredPlayerMode();
     applyChatPlacement();
     applyHudButtonVisibility();
     state.lastMsSession = null;
@@ -12569,6 +12608,7 @@ function exitMultiStream(switchToFocused = true) {
     state.msResizeObserver = null;
   }
   state.msActive = false;
+  applyCenteredPlayerMode();
   state.msTiles = [];
 
   for (const lg of stoppedLogins) {
@@ -22986,6 +23026,7 @@ function buildSettingsSearchIndex() {
     { key: 'def_qual', cat: 'player', sub: 'video', title: t('set_def_qual'), desc: t('set_def_qual_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'ms_qual', cat: 'player', sub: 'video', title: t('set_ms_qual'), desc: t('set_ms_qual_auto_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'sharpness', cat: 'player', sub: 'video', title: t('set_sharpness'), desc: t('set_sharpness_desc'), crumb: crumb('player', 'set_sub_video') },
+    { key: 'center_player', cat: 'player', sub: 'video', title: t('set_center_player'), desc: t('set_center_player_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'card_prev', cat: 'player', sub: 'video', title: t('set_card_prev'), desc: t('set_card_prev_desc'), crumb: crumb('player', 'set_sub_video') },
     { key: 'auto_pip', cat: 'player', sub: 'video', title: t('set_auto_pip'), desc: t('set_auto_pip_desc'), crumb: crumb('player', 'set_sub_video') },
     // Player - Audio
@@ -24286,6 +24327,14 @@ function renderSettingsPane() {
           escapeHtml(t('set_sharpness_desc')),
           `<button class="switch ${c.player.enhanced_sharpness ? 'on' : ''}" data-toggle="enhanced_sharpness"></button>`,
           'sharpness'
+        )}
+        ${settingRow(
+          Icons.layoutCinema(15),
+          'tone-accent',
+          escapeHtml(t('set_center_player')),
+          escapeHtml(t('set_center_player_desc')),
+          `<button class="switch ${c.player.center_player_vertically ? 'on' : ''}" data-toggle="center_player_vertically"></button>`,
+          'center_player'
         )}
         ${settingRow(
           Icons.eye(15),
@@ -27827,10 +27876,17 @@ function drawSmoothStatsChart(d) {
   const range = state.statsChartRange;   // '24h' | '7d' | '30d' | '1y'
 
   let labels = [];
+  let tooltipLabels = [];
   let rawVals = [];
+  const locale = getAppLanguage() || undefined;
+  const capFirst = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
+  const shortWd = (dt) => capFirst(dt.toLocaleDateString(locale, { weekday: 'short' }).replace(/\.$/, ''));
+  const fullDayTip = (dt) => capFirst(dt.toLocaleDateString(locale, { weekday: 'long', day: 'numeric', month: 'short' }));
+
   if (range === '24h') {
     const arr = metric === 'time' ? (d.hourly_watch_ms || Array(24).fill(0)) : (d.hourly_bandwidth_bytes || Array(24).fill(0));
     labels = Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, '0')}h`);
+    tooltipLabels = labels.slice();
     rawVals = arr.map((v) => Number(v) || 0);
   } else {
     const daysCount = range === '7d' ? 7 : range === '30d' ? 30 : 12;
@@ -27844,7 +27900,8 @@ function drawSmoothStatsChart(d) {
         for (const [k, v] of Object.entries(map)) {
           if (k.startsWith(ym)) sum += Number(v) || 0;
         }
-        labels.push(dt.toLocaleDateString(getAppLanguage() || undefined, { month: 'short' }));
+        labels.push(capFirst(dt.toLocaleDateString(locale, { month: 'short' }).replace(/\.$/, '')));
+        tooltipLabels.push(capFirst(dt.toLocaleDateString(locale, { month: 'long', year: 'numeric' })));
         rawVals.push(sum);
       }
     } else {
@@ -27852,7 +27909,8 @@ function drawSmoothStatsChart(d) {
       for (let i = daysCount - 1; i >= 0; i--) {
         const dt = new Date(now.getTime() - i * 86400000);
         const k = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-        labels.push(`${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}`);
+        labels.push(range === '7d' ? shortWd(dt) : `${shortWd(dt)} ${dt.getDate()}`);
+        tooltipLabels.push(fullDayTip(dt));
         rawVals.push(Number(map[k]) || 0);
       }
     }
@@ -27871,7 +27929,7 @@ function drawSmoothStatsChart(d) {
   if (subEl) {
     const baseTxt = t('st_period_total', { val: fmtVal(totalRaw) });
     subEl.textContent = peakIdx >= 0 && peakVal > 0
-      ? `${baseTxt} · ${t('st_chart_peak', { val: fmtVal(peakVal), lbl: labels[peakIdx] })}`
+      ? `${baseTxt} · ${t('st_chart_peak', { val: fmtVal(peakVal), lbl: tooltipLabels[peakIdx] || labels[peakIdx] })}`
       : baseTxt;
   }
 
@@ -27892,12 +27950,14 @@ function drawSmoothStatsChart(d) {
 
     const accentHex = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#9146ff';
     const accentRgb = getComputedStyle(document.documentElement).getPropertyValue('--accent-rgb').trim() || '145, 70, 255';
-    const step = Math.max(1, Math.ceil(labels.length / 12));
+    const maxTicks = range === '30d' ? Math.max(5, Math.floor(plotW / 72)) : 12;
+    const step = Math.max(1, Math.ceil(labels.length / maxTicks));
     const pts = rawVals.map((val, i) => ({
       x: padL + (labels.length > 1 ? (plotW * i) / (labels.length - 1) : plotW / 2),
       y: padT + plotH - (val / maxVal) * plotH,
       val,
       label: labels[i],
+      tipLabel: tooltipLabels[i] || labels[i],
     }));
 
     const buildCurve = () => {
@@ -27966,9 +28026,15 @@ function drawSmoothStatsChart(d) {
 
       // X labels
       ctx.fillStyle = 'rgba(160,160,180,0.72)';
+      let lastLabelRight = -Infinity;
       pts.forEach((p, i) => {
         if (i % step === 0 || i === pts.length - 1) {
-          ctx.fillText(p.label, Math.max(padL, Math.min(w - padR - 26, p.x - 12)), h - 8);
+          const tw = ctx.measureText(p.label).width;
+          const lx = Math.max(padL, Math.min(w - padR - tw, p.x - tw / 2));
+          if (i !== pts.length - 1 && lx < lastLabelRight + 8) return;
+          if (i === pts.length - 1 && lx < lastLabelRight + 6) return;
+          ctx.fillText(p.label, lx, h - 8);
+          lastLabelRight = lx + tw;
         }
       });
 
@@ -28018,7 +28084,7 @@ function drawSmoothStatsChart(d) {
       const tip = $('tgChartTooltip');
       if (tip && best) {
         const pctOfPeriod = totalRaw > 0 && best.val > 0 ? Math.round((best.val / totalRaw) * 100) : 0;
-        tip.innerHTML = `<div class="tg-chart-tooltip-lbl">${escapeHtml(best.label)}</div><div class="tg-float-tooltip-row"><span class="tg-chart-tooltip-val">${fmtVal(best.val)}</span>${pctOfPeriod > 0 ? `<span class="tg-float-tooltip-pct">${pctOfPeriod}%</span>` : ''}</div>`;
+        tip.innerHTML = `<div class="tg-chart-tooltip-lbl">${escapeHtml(best.tipLabel || best.label)}</div><div class="tg-float-tooltip-row"><span class="tg-chart-tooltip-val">${fmtVal(best.val)}</span>${pctOfPeriod > 0 ? `<span class="tg-float-tooltip-pct">${pctOfPeriod}%</span>` : ''}</div>`;
         tip.classList.remove('hidden');
 
         const cssX = best.x / scaleX;

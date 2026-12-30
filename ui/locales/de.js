@@ -1578,4 +1578,6 @@ export default {
   dl_remux_done_toast: "MP4-Konvertierung abgeschlossen: {title}",
   dl_remux_cancelled_toast: "Konvertierung abgebrochen (VOD behalten).",
   dl_resume_at: "Fortsetzen ab {time}",
+  set_center_player: "Videoplayer vertikal zentrieren",
+  set_center_player_desc: "Zentriert den Videoplayer beim Öffnen eines Streams über die gesamte Höhe (nach unten scrollen für Kanalinfos, VODs und Clips).",
 };

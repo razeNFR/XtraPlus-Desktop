@@ -1656,4 +1656,6 @@ export default {
   dl_remux_done_toast: "اكتمل التحويل إلى MP4: {title}",
   dl_remux_cancelled_toast: "تم إلغاء التحويل (تم الاحتفاظ بالفيديو).",
   dl_resume_at: "متابعة من {time}",
+  set_center_player: "توسيط مشغّل الفيديو عمودياً",
+  set_center_player_desc: "يعرض مشغّل الفيديو في منتصف ارتفاع الشاشة عند فتح البث (مرّر للأسفل لعرض معلومات القناة وملفات VOD والمقاطع).",
 };

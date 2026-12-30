@@ -347,6 +347,9 @@ pub struct PlayerConfig {
     /// Automatically manage the "XtraPlus Desktop" NVIDIA DRS profile (disables G-SYNC on the app to prevent stutter; ON by default)
     #[serde(default = "default_true")]
     pub nvidia_drs_profile_enabled: bool,
+    /// Vertically center the video player across the full watch height (scroll down for channel info, About, VODs & Clips; OFF by default)
+    #[serde(default)]
+    pub center_player_vertically: bool,
 }
 
 impl Default for PlayerConfig {
@@ -395,6 +398,7 @@ impl Default for PlayerConfig {
             multistream_custom_caps: default_ms_custom_caps(),
             auto_pip_mode: default_auto_pip_mode(),
             nvidia_drs_profile_enabled: true,
+            center_player_vertically: false,
         }
     }
 }

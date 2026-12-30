@@ -1069,7 +1069,7 @@ impl TwitchClient {
                         history { position updatedAt }
                         node {
                             id title status broadcastType createdAt publishedAt lengthSeconds
-                            previewThumbnailURL(width: 640, height: 360)
+                            previewThumbnailURL(width: 440, height: 248)
                             owner { id login displayName profileImageURL(width: 150) stream { id createdAt archiveVideo { id } } }
                             game { id displayName name }
                         }
@@ -1084,7 +1084,7 @@ impl TwitchClient {
                         history { position updatedAt }
                         node {
                             id title status broadcastType createdAt publishedAt lengthSeconds
-                            previewThumbnailURL(width: 640, height: 360)
+                            previewThumbnailURL(width: 440, height: 248)
                             owner { id login displayName profileImageURL(width: 150) stream { id createdAt } }
                             game { id displayName name }
                         }

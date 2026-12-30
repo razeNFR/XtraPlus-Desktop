@@ -1647,4 +1647,6 @@ export default {
   dl_remux_done_toast: "MP4 轉換完成：{title}",
   dl_remux_cancelled_toast: "已取消轉換（重播檔案已保留）。",
   dl_resume_at: "從 {time} 繼續播放",
+  set_center_player: "垂直置中顯示播放器",
+  set_center_player_desc: "開啟實況時將影片播放器在視窗全高內垂直置中顯示（向下捲動即可查看頻道資訊、重播與剪輯）。",
 };

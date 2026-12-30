@@ -1647,4 +1647,6 @@ export default {
   dl_remux_done_toast: "MP4変換が完了しました: {title}",
   dl_remux_cancelled_toast: "変換をキャンセルしました（VODを保持）。",
   dl_resume_at: "{time} から再開",
+  set_center_player: "プレーヤーを縦方向の中央に表示",
+  set_center_player_desc: "配信を開いたときにプレーヤーを画面の高さ全体の中央に配置します（下にスクロールするとチャンネル情報・VOD・クリップを表示できます）。",
 };
