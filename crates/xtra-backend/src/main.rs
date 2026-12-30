@@ -26,6 +26,10 @@ use xtra_chat::{
     ChatEvent, ChatHandle,
 };
 use xtra_core::*;
+use xtra_downloader::{
+    build_local_byterange_m3u8, index_fragmented_mp4_boxes, DownloadManager, SegmentByteRange,
+    StartDownloadRequest,
+};
 use xtra_hls_proxy::HlsProxyServer;
 use xtra_storage::Storage;
 use xtra_twitch::{DeviceCodeSession, OfflineFollowedChannel, TwitchClient};
@@ -45,6 +49,8 @@ struct AppState {
     storage: Storage,
     twitch: RwLock<TwitchClient>,
     proxy: HlsProxyServer,
+    downloads: DownloadManager,
+    rpc_port: std::sync::atomic::AtomicU16,
     chat_handle: Mutex<Option<ChatHandle>>,
     popout_chats: Mutex<HashMap<String, ChatHandle>>,
     sysmon: Mutex<sysmon::SysMonitor>,
@@ -1056,6 +1062,250 @@ async fn dispatch_command(
                 .await
                 .map_err(|e| e.to_string())?;
             to_val(res)
+        }
+
+        "get_default_download_dir" => {
+            to_val(DownloadManager::default_download_dir().to_string_lossy().to_string())
+        }
+
+        "fetch_vod_download_qualities" => {
+            let video_id = opt_str(&args, "video_id").unwrap_or_default();
+            let seek_preview_url = opt_str(&args, "seek_preview_url");
+            let direct_url = opt_str(&args, "direct_url");
+            let res = state
+                .proxy
+                .fetch_vod_download_qualities(
+                    &video_id,
+                    seek_preview_url.as_deref(),
+                    direct_url.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(res)
+        }
+
+        "fetch_clip_download_qualities" => {
+            let slug = req_str(&args, "slug")?;
+            let twitch = state.twitch.read().clone();
+            let res = twitch
+                .fetch_clip_download_qualities(&slug)
+                .await
+                .map_err(|e| e.to_string())?;
+            to_val(res)
+        }
+
+        "start_download" => {
+            let cfg_snap = state.config.read().clone();
+            let kind = opt_str(&args, "kind").unwrap_or_else(|| "vod".into());
+            let video_id = opt_str(&args, "video_id").unwrap_or_default();
+            let channel_login = opt_str(&args, "channel_login").unwrap_or_default();
+            let channel_name = opt_str(&args, "channel_name").unwrap_or_else(|| channel_login.clone());
+            let title = opt_str(&args, "title").unwrap_or_default();
+            let thumbnail_url = opt_str(&args, "thumbnail_url").unwrap_or_default();
+            let quality = opt_str(&args, "quality").unwrap_or_else(|| "Source".into());
+            let source_url = req_str(&args, "source_url")?;
+            let output_dir = opt_str(&args, "output_dir")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| cfg_snap.ui.download_dir.clone());
+            let from_secs = opt_i64(&args, "from_secs").unwrap_or(0).max(0) as u64;
+            let to_secs = opt_i64(&args, "to_secs").unwrap_or(0).max(0) as u64;
+            let duration_secs = opt_i64(&args, "duration_secs").unwrap_or(0).max(0) as u64;
+            let remux_mp4 = opt_bool(&args, "remux_mp4").unwrap_or(cfg_snap.ui.download_remux_mp4);
+
+            let rec = state
+                .downloads
+                .start_new(StartDownloadRequest {
+                    kind,
+                    video_id,
+                    channel_login,
+                    channel_name,
+                    title,
+                    thumbnail_url,
+                    quality,
+                    source_url,
+                    output_dir,
+                    from_secs,
+                    to_secs,
+                    duration_secs,
+                    remux_mp4,
+                })
+                .map_err(|e| e.to_string())?;
+            to_val(rec)
+        }
+
+        "list_downloads" => {
+            let list = state.downloads.list().map_err(|e| e.to_string())?;
+            let enriched: Vec<Value> = list
+                .into_iter()
+                .map(|r| {
+                    let exists = !r.output_path.is_empty() && std::path::Path::new(&r.output_path).exists();
+                    let needs_mp4_remux = r.kind == "vod"
+                        && r.status == "completed"
+                        && exists
+                        && (!r.media_format.eq_ignore_ascii_case("mp4")
+                            || !r.byterange_index_json.trim().is_empty());
+                    let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("file_exists".into(), json!(exists));
+                        obj.insert("needs_mp4_remux".into(), json!(needs_mp4_remux));
+                    }
+                    v
+                })
+                .collect();
+            to_val(enriched)
+        }
+
+        "pause_download" => {
+            let id = req_str(&args, "id")?;
+            let ok = state.downloads.pause(&id).map_err(|e| e.to_string())?;
+            to_val(ok)
+        }
+
+        "resume_download" => {
+            let id = req_str(&args, "id")?;
+            let remux_mp4 = state.config.read().ui.download_remux_mp4;
+            let rec = state.downloads.resume(&id, remux_mp4).map_err(|e| e.to_string())?;
+            to_val(rec)
+        }
+
+        "cancel_download" => {
+            let id = req_str(&args, "id")?;
+            state.downloads.cancel(&id).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+
+        "delete_download" => {
+            let id = req_str(&args, "id")?;
+            let delete_file = opt_bool(&args, "delete_file").unwrap_or(false);
+            state.downloads.delete(&id, delete_file).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+
+        "remux_download_to_mp4" => {
+            let id = req_str(&args, "id")?;
+            let rec = state
+                .downloads
+                .remux_completed_to_mp4(&id)
+                .map_err(|e| e.to_string())?;
+            to_val(rec)
+        }
+
+        "get_ffmpeg_status" => {
+            let st = state.downloads.ffmpeg_status().await;
+            to_val(st)
+        }
+
+        "install_ffmpeg" => {
+            let cur = state.downloads.ffmpeg_status().await;
+            if cur.available || cur.installing {
+                return to_val(json!({ "started": false, "status": cur }));
+            }
+            let st_clone = state.clone();
+            tokio::spawn(async move {
+                let tx = st_clone.events_tx.clone();
+                let _ = st_clone
+                    .downloads
+                    .install_ffmpeg(move |ev| {
+                        if let Ok(val) = serde_json::to_value(&ev) {
+                            let _ = tx.send(BackendEvent {
+                                event: "ffmpeg-install-progress".to_string(),
+                                target: None,
+                                payload: val,
+                            });
+                        }
+                    })
+                    .await;
+            });
+            to_val(json!({ "started": true }))
+        }
+
+        "get_download_path" => {
+            let id = req_str(&args, "id")?;
+            let rec = state
+                .downloads
+                .get(&id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Download not found".to_string())?;
+            to_val(json!({
+                "id": rec.id,
+                "output_path": rec.output_path,
+                "exists": !rec.output_path.is_empty() && std::path::Path::new(&rec.output_path).exists(),
+            }))
+        }
+
+        "get_download_playback_info" => {
+            let id = req_str(&args, "id")?;
+            let mut rec = state
+                .downloads
+                .get(&id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Download not found".to_string())?;
+            if rec.output_path.is_empty() || !std::path::Path::new(&rec.output_path).exists() {
+                return Err("Downloaded file not found on disk".into());
+            }
+            // Auto-heal existing concatenated fMP4 VODs (created before byte-range fMP4 indexing)
+            // in <5 ms by scanning top-level MP4 box headers so Chromium NEVER freezes scanning multi-GB fMP4!
+            if rec.kind == "vod"
+                && rec.media_format.eq_ignore_ascii_case("mp4")
+                && rec.byterange_index_json.trim().is_empty()
+            {
+                let path_clone = std::path::PathBuf::from(&rec.output_path);
+                let dur_secs = rec.duration_secs;
+                if let Ok(Some(ranges)) = tokio::task::spawn_blocking(move || {
+                    index_fragmented_mp4_boxes(&path_clone, dur_secs)
+                })
+                .await
+                {
+                    if let Ok(json_str) = serde_json::to_string(&ranges) {
+                        rec.byterange_index_json = json_str;
+                        let _ = state.storage.upsert_download(&rec);
+                    }
+                }
+            }
+            let port = state.rpc_port.load(std::sync::atomic::Ordering::Relaxed);
+            let tok_q: String = url::form_urlencoded::byte_serialize(state.token.as_bytes()).collect();
+            let has_byterange_hls = !rec.byterange_index_json.trim().is_empty();
+            let (mode, media_url) = if has_byterange_hls {
+                (
+                    "hls",
+                    format!("http://127.0.0.1:{port}/local-media/{}/playlist.m3u8?token={tok_q}", rec.id),
+                )
+            } else {
+                let ext = if rec.media_format.eq_ignore_ascii_case("ts") { "ts" } else { "mp4" };
+                (
+                    "mp4",
+                    format!("http://127.0.0.1:{port}/local-media/{}/media.{ext}?token={tok_q}", rec.id),
+                )
+            };
+            let is_full_vod = rec.kind == "vod"
+                && rec.from_secs == 0
+                && (rec.to_secs == 0
+                    || rec.duration_secs == 0
+                    || rec.to_secs + 15 >= rec.duration_secs);
+            xtra_core::diag::info(
+                "VOD",
+                format!(
+                    "[download:{}] Lecture locale mode={} fmt={} full={} ({})",
+                    rec.id, mode, rec.media_format, is_full_vod, rec.output_path
+                ),
+            );
+            to_val(json!({
+                "id": rec.id,
+                "video_id": rec.video_id,
+                "kind": rec.kind,
+                "mode": mode,
+                "media_format": rec.media_format,
+                "is_full_vod": is_full_vod,
+                "from_secs": rec.from_secs,
+                "to_secs": rec.to_secs,
+                "url": media_url,
+                "title": rec.title,
+                "channel_login": rec.channel_login,
+                "channel_name": rec.channel_name,
+                "thumbnail_url": rec.thumbnail_url,
+                "duration_secs": rec.duration_secs,
+                "quality": rec.quality,
+            }))
         }
 
         "fetch_followed_games" => {
@@ -2397,6 +2647,165 @@ async fn health_handler() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+/// Handles CORS preflight (`OPTIONS`) for local media byte-range requests from `xtra://app`
+/// (`Range` is not a CORS-safelisted header in Chromium `fetch`/`XHR`, so `hls.js` preflights it).
+async fn local_media_options_handler() -> Response {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("Access-Control-Allow-Origin", "xtra://app")
+        .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        .header("Access-Control-Allow-Headers", "Range, Content-Type")
+        .header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+        .header("Access-Control-Max-Age", "86400")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Serves an HLS `#EXT-X-BYTERANGE` playlist for a verified local `.ts` or fragmented `.mp4`
+/// download record so `hls.js` can play and seek multi-GB recordings with zero freezes.
+async fn local_media_playlist_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !check_auth(&state, &headers, q.get("token").map(|s| s.as_str())) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(Some(rec)) = state.downloads.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ranges: Vec<SegmentByteRange> =
+        serde_json::from_str(&rec.byterange_index_json).unwrap_or_default();
+    if ranges.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let port = state.rpc_port.load(std::sync::atomic::Ordering::Relaxed);
+    let tok_q: String = url::form_urlencoded::byte_serialize(state.token.as_bytes()).collect();
+    let ext = if rec.media_format.eq_ignore_ascii_case("ts") { "ts" } else { "mp4" };
+    let media_url = format!(
+        "http://127.0.0.1:{port}/local-media/{}/media.{ext}?token={tok_q}",
+        rec.id
+    );
+    let body = build_local_byterange_m3u8(&media_url, &ranges);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/vnd.apple.mpegurl")
+        .header("Access-Control-Allow-Origin", "xtra://app")
+        .header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+        .header("Cache-Control", "no-store")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// Streams a verified downloaded media file with full HTTP `Range` (`206 Partial Content`)
+/// support. Files are resolved strictly by download ID from SQLite (never arbitrary paths!).
+async fn local_media_file_handler(
+    State(state): State<Arc<AppState>>,
+    Path((id, _filename)): Path<(String, String)>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    if !check_auth(&state, &headers, q.get("token").map(|s| s.as_str())) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(Some(rec)) = state.downloads.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if rec.output_path.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(mut file) = tokio::fs::File::open(&rec.output_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let content_type = if rec.output_path.to_ascii_lowercase().ends_with(".ts") {
+        "video/mp2t"
+    } else {
+        "video/mp4"
+    };
+
+    // Parse optional single HTTP Range header (`bytes=start-end` / `bytes=start-`)
+    let mut start: u64 = 0;
+    let mut end: u64 = file_len - 1;
+    let mut is_partial = false;
+    if let Some(range_val) = headers.get("range").and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_val.trim().strip_prefix("bytes=") {
+            let first_range = spec.split(',').next().unwrap_or("").trim();
+            if let Some((s_str, e_str)) = first_range.split_once('-') {
+                if s_str.is_empty() {
+                    if let Ok(suffix) = e_str.trim().parse::<u64>() {
+                        start = file_len.saturating_sub(suffix);
+                        end = file_len - 1;
+                        is_partial = true;
+                    }
+                } else if let Ok(s) = s_str.trim().parse::<u64>() {
+                    if s >= file_len {
+                        return Response::builder()
+                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header("Content-Range", format!("bytes */{file_len}"))
+                            .header("Access-Control-Allow-Origin", "xtra://app")
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    start = s;
+                    if !e_str.trim().is_empty() {
+                        if let Ok(e) = e_str.trim().parse::<u64>() {
+                            end = e.min(file_len - 1);
+                        }
+                    }
+                    if end < start {
+                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                    }
+                    is_partial = true;
+                }
+            }
+        }
+    }
+
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let chunk_len = end - start + 1;
+    let reader = file.take(chunk_len);
+    let byte_stream = stream::unfold(reader, |mut r| async move {
+        let mut buf = vec![0u8; 256 * 1024];
+        match r.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), r))
+            }
+            Err(e) => Some((Err(e), r)),
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(if is_partial {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header("Content-Type", content_type)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Length", chunk_len.to_string())
+        .header("Access-Control-Allow-Origin", "xtra://app")
+        .header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+        .header("Cache-Control", "no-store");
+    if is_partial {
+        builder = builder.header("Content-Range", format!("bytes {start}-{end}/{file_len}"));
+    }
+    builder.body(Body::from_stream(byte_stream)).unwrap()
+}
+
 fn parse_parent_pid() -> Option<u32> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -2531,6 +2940,21 @@ async fn main() {
 
     let (events_tx, _) = broadcast::channel::<BackendEvent>(2048);
 
+    let dl_events_tx = events_tx.clone();
+    let downloads = DownloadManager::new(
+        storage.clone(),
+        paths.data_dir.clone(),
+        Arc::new(move |ev| {
+            if let Ok(val) = serde_json::to_value(&ev) {
+                let _ = dl_events_tx.send(BackendEvent {
+                    event: "download-progress".to_string(),
+                    target: None,
+                    payload: val,
+                });
+            }
+        }),
+    );
+
     let app_state = Arc::new(AppState {
         token,
         paths,
@@ -2538,6 +2962,8 @@ async fn main() {
         storage,
         twitch: RwLock::new(twitch),
         proxy,
+        downloads,
+        rpc_port: std::sync::atomic::AtomicU16::new(0),
         chat_handle: Mutex::new(None),
         popout_chats: Mutex::new(HashMap::new()),
         sysmon: Mutex::new(sysmon::SysMonitor::new(parent_pid)),
@@ -2575,12 +3001,23 @@ async fn main() {
         .route("/health", get(health_handler))
         .route("/events", get(events_handler))
         .route("/rpc/:cmd", post(rpc_handler))
+        .route(
+            "/local-media/:id/playlist.m3u8",
+            get(local_media_playlist_handler).options(local_media_options_handler),
+        )
+        .route(
+            "/local-media/:id/:filename",
+            get(local_media_file_handler).options(local_media_options_handler),
+        )
         .with_state(app_state.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("Failed to bind xtra-backend RPC listener");
     let rpc_port = listener.local_addr().unwrap().port();
+    app_state
+        .rpc_port
+        .store(rpc_port, std::sync::atomic::Ordering::Relaxed);
 
     // Signal Electron main process that both HLS proxy & RPC server are ready!
     let ready_line = json!({

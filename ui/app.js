@@ -271,12 +271,18 @@ const state = {
     emitTimer: null,
     watchdogTimer: null,
   },
-  followingTab: 'live',       // 'live' | 'vods' | 'clips' | 'channels' | 'categories' | 'continue'
+  followingTab: 'live',       // 'live' | 'vods' | 'clips' | 'channels' | 'categories' | 'continue' | 'downloads'
+  followingTabInitialized: false,
   followedGames: [],
   followedGamesLoaded: false,
   followedGamesSort: 'viewers_desc',
   _followedGamesInFlight: null,
   browseCategoryId: '',
+  downloads: [],
+  downloadsLoaded: false,
+  downloadLiveTelemetry: {},
+  defaultDownloadDir: '',
+  activeClipMeta: null,
   lastNonWatchView: 'dashboard', // Restored when clicking Mini or Close X so we return to the previous page
   activeVodMeta: null,        // { id, seek_previews_url, direct_url } for clean DMCA toggle reload
   docPipWindow: null,
@@ -488,6 +494,85 @@ function stopTitleMarquee(el) {
   el.textContent = orig;
 }
 
+const LOCAL_VOD_PROGRESS_KEY = 'xtraplus_local_vod_progress_v1';
+
+function readLocalVodProgressMap() {
+  try {
+    const raw = localStorage.getItem(LOCAL_VOD_PROGRESS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writeLocalVodProgressMap(map) {
+  try {
+    const entries = Object.entries(map || {});
+    if (entries.length > 200) {
+      entries.sort((a, b) => (Number(b[1]?.updated_at) || 0) - (Number(a[1]?.updated_at) || 0));
+      map = Object.fromEntries(entries.slice(0, 200));
+    }
+    localStorage.setItem(LOCAL_VOD_PROGRESS_KEY, JSON.stringify(map));
+  } catch (_) {}
+}
+
+function recordLocalVodProgress(videoId, positionSecs, durationSecs = 0) {
+  const cleanId = String(videoId || '').replace(/^v/i, '').trim();
+  const pos = Math.floor(Number(positionSecs) || 0);
+  if (!cleanId || !/^\d+$/.test(cleanId) || pos < 10) return;
+  const dur = Math.floor(Number(durationSecs) || 0);
+  const map = readLocalVodProgressMap();
+  map[cleanId] = {
+    position_secs: pos,
+    duration_secs: dur || Number(map[cleanId]?.duration_secs) || 0,
+    updated_at: Date.now(),
+  };
+  writeLocalVodProgressMap(map);
+  if (IS_TAB_WINDOW) {
+    try {
+      getTabParentBridge()?.syncVodProgress?.(cleanId, pos, dur);
+    } catch (_) {}
+  } else {
+    applySyncedVodProgressInMain(cleanId, pos, dur);
+  }
+}
+
+function clearLocalVodProgress(videoId) {
+  const cleanId = String(videoId || '').replace(/^v/i, '').trim();
+  if (!cleanId) return;
+  const map = readLocalVodProgressMap();
+  if (cleanId in map) {
+    delete map[cleanId];
+    writeLocalVodProgressMap(map);
+  }
+}
+
+function applySyncedVodProgressInMain(videoId, positionSecs, durationSecs = 0) {
+  const cleanId = String(videoId || '').replace(/^v/i, '').trim();
+  const pos = Math.floor(Number(positionSecs) || 0);
+  if (!cleanId || pos < 10) return;
+  if (Array.isArray(state.viewedVods)) {
+    const existing = state.viewedVods.find((x) => String(x.id || '').replace(/^v/i, '') === cleanId);
+    if (existing) {
+      existing.position_secs = pos;
+      if (durationSecs > 0 && !existing.duration_secs) existing.duration_secs = durationSecs;
+    }
+    state._viewedVodsMapSrc = null;
+  }
+  if (state.view === 'following') {
+    if (state.followingTab === 'downloads') renderDownloadsUi();
+    else if (state.followingTab === 'continue') renderContinueWatchingGrid();
+    else if (state.followingTab === 'vods') renderFollowingVodsGrid(false);
+  } else if (state.view === 'dashboard' && typeof renderHomeDashboardDom === 'function') {
+    renderHomeDashboardDom();
+  }
+  if (!$('downloadsPopover')?.classList.contains('hidden')) {
+    renderDownloadsPopover();
+  }
+}
+
 function flushVodProgressNow() {
   try {
     if (
@@ -503,31 +588,61 @@ function flushVodProgressNow() {
     const video = $('mainVideo');
     const curPos = Math.floor(video?.currentTime || 0);
     if (curPos < 10) return;
-    const vid = String(state.activeStream.stream_id);
+    const vid = String(state.activeStream.stream_id).replace(/^v/i, '').trim();
+    const dur = Math.floor(
+      Number(state.activeVodMeta?.duration_secs) ||
+      (Number.isFinite(video?.duration) ? video.duration : 0)
+    );
     state.lastVodSyncAt = Date.now();
+    recordLocalVodProgress(vid, curPos, dur);
     invoke('update_viewed_video_position', { videoId: vid, positionSecs: curPos }).catch(() => {});
     if (Array.isArray(state.viewedVods)) {
-      const existing = state.viewedVods.find((x) => String(x.id) === vid);
+      const existing = state.viewedVods.find((x) => String(x.id || '').replace(/^v/i, '') === vid);
       if (existing) {
         existing.position_secs = curPos;
       }
+      state._viewedVodsMapSrc = null;
     }
   } catch (_) {}
 }
 
 function getViewedVodProgress(videoId) {
-  if (!videoId || !Array.isArray(state.viewedVods)) return null;
-  if (state._viewedVodsMapSrc !== state.viewedVods || state._viewedVodsMapLen !== state.viewedVods.length) {
-    const map = new Map();
-    for (const v of state.viewedVods) {
-      if (v && v.id != null) map.set(String(v.id), v);
+  const cleanId = String(videoId || '').replace(/^v/i, '').trim();
+  if (!cleanId) return null;
+  let remoteHit = null;
+  if (Array.isArray(state.viewedVods)) {
+    if (state._viewedVodsMapSrc !== state.viewedVods || state._viewedVodsMapLen !== state.viewedVods.length) {
+      const map = new Map();
+      for (const v of state.viewedVods) {
+        if (v && v.id != null) map.set(String(v.id).replace(/^v/i, ''), v);
+      }
+      state._viewedVodsMapSrc = state.viewedVods;
+      state._viewedVodsMapLen = state.viewedVods.length;
+      state._viewedVodsMap = map;
     }
-    state._viewedVodsMapSrc = state.viewedVods;
-    state._viewedVodsMapLen = state.viewedVods.length;
-    state._viewedVodsMap = map;
+    const hit = state._viewedVodsMap.get(cleanId);
+    if (hit && Number(hit.position_secs) > 10) remoteHit = hit;
   }
-  const hit = state._viewedVodsMap.get(String(videoId));
-  return hit && Number(hit.position_secs) > 10 ? hit : null;
+  const localMap = readLocalVodProgressMap();
+  const localHit = localMap[cleanId];
+  if (localHit && Number(localHit.position_secs) > 10) {
+    if (!remoteHit) {
+      return {
+        id: cleanId,
+        position_secs: Number(localHit.position_secs),
+        duration_secs: Number(localHit.duration_secs) || 0,
+      };
+    }
+    // Prefer local progress when updated within the last 12 hours (fresh playback in tab / offline)
+    if (Date.now() - (Number(localHit.updated_at) || 0) < 12 * 3600 * 1000) {
+      return {
+        ...remoteHit,
+        position_secs: Number(localHit.position_secs),
+        duration_secs: Number(remoteHit.duration_secs) || Number(localHit.duration_secs) || 0,
+      };
+    }
+  }
+  return remoteHit;
 }
 
 function fmtQualityLabel(height, frameRate, isSource = false) {
@@ -765,6 +880,7 @@ async function init() {
   state.chatIdentityCustomChannelToggle = false;
   state.chatIdentityColorPickerOpen = false;
   await applyLanguageFromConfig();
+  applyFollowingTabsLayout();
   applyThemeFromConfig();
   applyEnhancedSharpness();
   applyHudButtonVisibility();
@@ -1098,6 +1214,7 @@ async function init() {
   loadTopGames();
   loadFollowedLive();
   loadFollowedGames(false);
+  loadDownloads();
   loadSidebarExtras();
   loadMultiGroups();
   if (getActiveAccount()) {
@@ -1207,6 +1324,7 @@ function mountStaticIcons() {
   if ($('appUpdateHeadIco')) $('appUpdateHeadIco').innerHTML = Icons.download(18);
   if ($('btnCloseAppUpdate')) $('btnCloseAppUpdate').innerHTML = Icons.x(15);
   if ($('topDropsIcon')) $('topDropsIcon').innerHTML = Icons.gift(17);
+  if ($('topDownloadsIcon')) $('topDownloadsIcon').innerHTML = Icons.download(17);
   if ($('topWhispersIcon')) $('topWhispersIcon').innerHTML = Icons.chat(17);
   $('btnRefreshFollows').innerHTML = Icons.refresh(13);
   if ($('btnSidebarSort')) $('btnSidebarSort').innerHTML = Icons.swap(13);
@@ -1215,6 +1333,12 @@ function mountStaticIcons() {
   if ($('btnSidebarHideSimilar')) $('btnSidebarHideSimilar').innerHTML = Icons.eyeOff(13);
   $('btnRefreshHome').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   if ($('btnCustomizeHome')) $('btnCustomizeHome').innerHTML = `${Icons.sliders(14)}<span>${t('dash_customize')}</span>`;
+  if ($('btnCustomizeFollowing')) $('btnCustomizeFollowing').innerHTML = `${Icons.sliders(14)}<span>${t('ftabs_customize_btn')}</span>`;
+  if ($('followingCustHeadIco')) $('followingCustHeadIco').innerHTML = Icons.sliders(18);
+  if ($('btnCloseFollowingCustomize')) $('btnCloseFollowingCustomize').innerHTML = Icons.x(15);
+  if ($('vodDlHeadIco')) $('vodDlHeadIco').innerHTML = Icons.download(18);
+  if ($('btnCloseVodDownload')) $('btnCloseVodDownload').innerHTML = Icons.x(15);
+  if ($('dlFolderIco')) $('dlFolderIco').innerHTML = Icons.folder(14);
   if ($('btnRefreshDash')) $('btnRefreshDash').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   if ($('homeCustHeadIco')) $('homeCustHeadIco').innerHTML = Icons.sliders(18);
   if ($('btnCloseHomeCustomize')) $('btnCloseHomeCustomize').innerHTML = Icons.x(15);
@@ -1233,6 +1357,7 @@ function mountStaticIcons() {
   $('btnBrowseBack').innerHTML = `${Icons.arrowLeft(14)}<span>${t('tab_categories')}</span>`;
   $('btnRefreshCatStreams').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   $('btnRefreshFollowingPage').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
+  applyFollowingTabsLayout();
   $('btnRefreshStats').innerHTML = Icons.refresh(16);
   $('btnResetStatsTop').innerHTML = Icons.trash(16);
   $('btnPlayPause').innerHTML = Icons.pause(20);
@@ -1248,6 +1373,10 @@ function mountStaticIcons() {
   $('btnTheatre').innerHTML = Icons.theatre(20);
   $('btnFullscreen').innerHTML = Icons.maximize(20);
   updateWatchAdblockButton();
+  if ($('btnWatchDownload')) {
+    $('btnWatchDownload').innerHTML = `${Icons.download(14)}<span class="cag-lbl">${escapeHtml(t('dl_btn'))}</span>`;
+    $('btnWatchDownload').title = t('tt_download_vod');
+  }
   $('btnWatchMulti').innerHTML = `${Icons.grid(14)}<span class="cag-lbl">Multi-Stream</span>`;
   $('btnWatchMulti').title = 'Multi-Stream';
   if ($('btnWatchPipOverlay')) {
@@ -4980,8 +5109,10 @@ async function removeViewedVideoEverywhere(videoId) {
   const vid = String(videoId || '').trim();
   if (!vid) return false;
   state.dismissedVodIds.add(vid);
+  clearLocalVodProgress(vid);
   state.viewedVods = (state.viewedVods || []).filter((x) => String(x.id) !== vid);
   renderContinueWatchingGrid();
+  if (state.view === 'following' && state.followingTab === 'downloads') renderDownloadsUi();
   if (state.view === 'dashboard') renderHomeDashboardDom();
   try {
     const ok = await invoke('remove_viewed_video', { videoId: vid });
@@ -5076,10 +5207,14 @@ function renderContinueWatchingGrid() {
       const liveMatch = liveByLogin.get((v.channel_login || '').toLowerCase());
       const thumbUrl = resolveVodThumbUrl(v, liveMatch);
       const av = v.avatar_url || liveMatch?.avatar_url || findKnownAvatar(v.channel_login);
+      const localDl = findFullCompletedDownloadForVod(v.id, v.duration_secs);
       return `<article class="stream-card vod-card" data-cw="${i}">
         <div class="thumb-wrap">
           ${thumbUrl ? `<img class="thumb-img cw-vod-img" src="${escapeHtml(thumbUrl)}" data-fallback-av="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : blurredAvatarPlaceholderHtml(av)}
-          <button type="button" class="cw-remove-btn" data-cw-rm="${escapeHtml(String(v.id))}" title="${escapeHtml(t('cw_remove_tip'))}">${Icons.x(13)}</button>
+          <div class="thumb-badge-tr">
+            ${localDl ? `<span class="badge-downloaded" title="${escapeHtml(t('dl_badge_offline_tip'))}">${Icons.check(12)}</span>` : ''}
+            <button type="button" class="cw-remove-btn" data-cw-rm="${escapeHtml(String(v.id))}" title="${escapeHtml(t('cw_remove_tip'))}">${Icons.x(13)}</button>
+          </div>
           <div class="thumb-badge-tl"><span class="badge-dark">${fmtDurationSecs(v.position_secs)} / ${fmtDurationSecs(v.duration_secs)}</span></div>
           <div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${pct.toFixed(1)}%"></div></div>
         </div>
@@ -5258,6 +5393,7 @@ function buildFollowingVodCardEl(v, liveByLogin) {
   const isWatched = status === 'watched';
   const resumePct = isWatched ? 100 : viewed && dur > 0 ? Math.max(2, Math.min(100, (viewed.position_secs / dur) * 100)) : 0;
   const ago = fmtRelativeAgo(v.created_at);
+  const localDl = findFullCompletedDownloadForVod(v.id, dur);
   const card = document.createElement('article');
   card.className = `stream-card vod-card${isWatched ? ' is-vod-watched' : ''}`;
   card.dataset.fvodId = String(v.id);
@@ -5266,7 +5402,9 @@ function buildFollowingVodCardEl(v, liveByLogin) {
       ${thumbUrl ? `<img class="thumb-img fvod-thumb-img" src="${escapeHtml(thumbUrl)}" data-fallback-av="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : blurredAvatarPlaceholderHtml(av)}
       <div class="thumb-badge-tl"><span class="badge-dark">${viewed && !isWatched ? `${fmtDurationSecs(viewed.position_secs)} / ` : ''}${fmtDurationSecs(dur)}</span></div>
       <div class="thumb-badge-tr">
+        ${localDl ? `<span class="badge-downloaded" title="${escapeHtml(t('dl_badge_offline_tip'))}">${Icons.check(12)}</span>` : ''}
         ${v.is_sub_only ? `<span class="badge-sub-only">${Icons.lock(11)} Sub</span>` : ''}
+        ${localDl ? '' : `<button type="button" class="vod-dl-card-btn" data-fvod-dl="1" title="${escapeHtml(t('tt_download_vod'))}">${Icons.download(12)}</button>`}
         <button type="button" class="vod-watched-btn${isWatched ? ' active' : ''}" data-fvod-watch="${escapeHtml(String(v.id))}" title="${escapeHtml(isWatched ? t('fvod_mark_unwatched') : t('fvod_mark_watched'))}">${isWatched ? Icons.check(12) : Icons.eye(12)}</button>
       </div>
       ${v.view_count ? `<div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('unit_views', { n: fmtCompact(v.view_count) }))}</span></div>` : ''}
@@ -5288,6 +5426,23 @@ function buildFollowingVodCardEl(v, liveByLogin) {
       if (img.parentElement) img.outerHTML = blurredAvatarPlaceholderHtml(fbAv);
     };
   }
+  const dlBtn = card.querySelector('[data-fvod-dl]');
+  if (dlBtn) {
+    dlBtn.onclick = (e) => {
+      e.stopPropagation();
+      openDownloadModal({
+        kind: 'vod',
+        video_id: v.id,
+        channel_login: v.channel_login,
+        channel_name: v.channel_name || v.channel_login,
+        title: v.title || 'VOD',
+        thumbnail_url: thumbUrl || '',
+        duration_secs: dur,
+        seek_previews_url: v.seek_previews_url || '',
+        direct_url: v.direct_url || '',
+      });
+    };
+  }
   const watchBtn = card.querySelector('[data-fvod-watch]');
   if (watchBtn) {
     watchBtn.onclick = (e) => {
@@ -5304,7 +5459,7 @@ function buildFollowingVodCardEl(v, liveByLogin) {
     duration: dur,
   });
   card.onclick = (e) => {
-    if (e.target.closest('.vod-watched-btn')) return;
+    if (e.target.closest('.vod-watched-btn, .vod-dl-card-btn')) return;
     stopCardHoverPreview();
     const curViewed = getViewedVodProgress(v.id);
     openVod(curViewed ? { ...v, resume_position_secs: curViewed.position_secs } : v);
@@ -5511,6 +5666,7 @@ function buildFollowingClipCardEl(cl) {
     <div class="thumb-wrap">
       <img class="thumb-img" src="${escapeHtml(cl.thumbnail_url || '')}" loading="lazy" decoding="async" alt="" />
       <div class="thumb-badge-tl"><span class="badge-dark">${Math.round(cl.duration_seconds || cl.duration_secs || 0)}s</span></div>
+      <div class="thumb-badge-tr"><button type="button" class="vod-dl-card-btn" data-fclip-dl="1" title="${escapeHtml(t('tt_download_clip'))}">${Icons.download(12)}</button></div>
       <div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('unit_views', { n: fmtCompact(cl.view_count) }))}</span></div>
       ${ago ? `<div class="thumb-badge-br"><span class="badge-dark">${escapeHtml(ago)}</span></div>` : ''}
     </div>
@@ -5522,7 +5678,26 @@ function buildFollowingClipCardEl(cl) {
         ${cl.game_name ? `<div class="card-game">${escapeHtml(cl.game_name)}</div>` : ''}
       </div>
     </div>`;
-  card.onclick = () => openClip(cl);
+  const dlBtn = card.querySelector('[data-fclip-dl]');
+  if (dlBtn) {
+    dlBtn.onclick = (e) => {
+      e.stopPropagation();
+      openDownloadModal({
+        kind: 'clip',
+        slug: cl.slug || cl.id,
+        video_id: cl.slug || cl.id,
+        channel_login: cl.broadcaster_login || '',
+        channel_name: cl.broadcaster_name || cl.broadcaster_login || '',
+        title: cl.title || 'Clip',
+        thumbnail_url: cl.thumbnail_url || '',
+        duration_secs: Math.round(cl.duration_seconds || cl.duration_secs || 0),
+      });
+    };
+  }
+  card.onclick = (e) => {
+    if (e.target.closest('.vod-dl-card-btn')) return;
+    openClip(cl);
+  };
   return card;
 }
 
@@ -5725,7 +5900,9 @@ function renderFollowingPage() {
     );
   }
   if ($('ftCountContinue')) $('ftCountContinue').textContent = String((state.viewedVods || []).length);
+  if ($('ftCountDownloads')) $('ftCountDownloads').textContent = String((state.downloads || []).length);
 
+  applyFollowingTabsLayout();
   const tab = state.followingTab || 'live';
   $('followingTabs')?.querySelectorAll('.search-tab').forEach((b) => {
     b.classList.toggle('active', b.dataset.ftab === tab);
@@ -5736,6 +5913,7 @@ function renderFollowingPage() {
   $('followingChannelsWrap')?.classList.toggle('hidden', tab !== 'channels');
   $('followingCategoriesWrap')?.classList.toggle('hidden', tab !== 'categories');
   $('followingContinueWrap')?.classList.toggle('hidden', tab !== 'continue');
+  $('followingDownloadsWrap')?.classList.toggle('hidden', tab !== 'downloads');
 
   if (!state.followedGamesLoaded && !state._followedGamesInFlight) {
     loadFollowedGames(false);
@@ -5749,6 +5927,9 @@ function renderFollowingPage() {
   } else if (tab === 'categories') {
     if (!state.followedGamesLoaded) loadFollowedGames(false);
     renderFollowingCategoriesGrid();
+  } else if (tab === 'downloads') {
+    if (!state.downloadsLoaded) loadDownloads();
+    renderDownloadsUi();
   }
 
   // Silently preload VOD & Clips once full Twitch follows are known (re-triggers if early load only saw local follows!)
@@ -7810,6 +7991,8 @@ async function openStream(stream, opts = {}) {
   $('dvrDmcaLayer').innerHTML = '';
   $('watchAvatarLive').classList.toggle('hidden', stream.is_live === false);
   $('btnGoLive').classList.add('hidden');
+  $('btnWatchDownload')?.classList.add('hidden');
+  state.activeClipMeta = null;
   $('channelLowerSection').classList.remove('hidden');
   applyHudButtonVisibility();
   syncPipOverlaysForActiveStream();
@@ -7989,11 +8172,19 @@ async function openVod(vod) {
     id: vod.id || '',
     seek_previews_url: vod.seek_previews_url || null,
     direct_url: vod.direct_url || null,
+    is_local_download: Boolean(vod.is_local_download),
+    duration_secs: Number(vod.length_seconds || vod.duration_secs) || 0,
+    thumbnail_url: vod.thumbnail_url || '',
+    title: vod.title || '',
+    channel_login: vod.channel_login || '',
+    channel_name: vod.channel_name || vod.channel_login || '',
   };
+  state.activeClipMeta = null;
   $('dvrDmcaLayer').innerHTML = '';
   $('hudDmcaPill')?.classList.add('hidden');
   $('watchAvatarLive').classList.add('hidden');
   $('watchChannelBar')?.querySelector('.channel-action-group')?.classList.remove('hidden');
+  $('btnWatchDownload')?.classList.toggle('hidden', Boolean(vod.is_local_download));
   $('channelLowerSection')?.classList.remove('hidden');
   const initAvatar = vod.avatar_url || findKnownAvatar(vod.channel_login) || '';
   state.activeStream = {
@@ -8059,12 +8250,38 @@ async function openVod(vod) {
       .catch(() => {});
   }
 
-  const url = vod.direct_url
-    ? vod.direct_url
-    : await invoke('resolve_vod_url', {
-        videoId: vod.id,
-        seekPreview: vod.seek_previews_url || null,
-      });
+  let url = vod.direct_url || '';
+  let useLocalMp4 = Boolean(vod.is_local_mp4);
+  let isLocalDownload = Boolean(vod.is_local_download);
+
+  if (!url && !isLocalDownload && vod.id) {
+    const localMatch = findFullCompletedDownloadForVod(vod.id, Number(vod.length_seconds || vod.duration_secs) || 0);
+    if (localMatch) {
+      try {
+        const info = await invoke('get_download_playback_info', { id: localMatch.id });
+        if (info && info.url) {
+          url = info.url;
+          isLocalDownload = true;
+          useLocalMp4 = info.mode === 'mp4';
+          if (state.activeVodMeta) {
+            state.activeVodMeta.is_local_download = true;
+            state.activeVodMeta.direct_url = info.url;
+          }
+          $('btnWatchDownload')?.classList.add('hidden');
+          diagLog('VOD', `[${vod.channel_login || 'vod'}] Ouverture locale automatique (dl=${localMatch.id} · mode=${info.mode})`);
+        }
+      } catch (_) {
+        // Local file missing or moved -> seamlessly fall back to online Twitch playback
+      }
+    }
+  }
+
+  if (!url) {
+    url = await invoke('resolve_vod_url', {
+      videoId: vod.id,
+      seekPreview: vod.seek_previews_url || null,
+    });
+  }
   if (vod.skip_chat_replay) {
     chatDisconnectRpc();
     state.chatChannelLogin = null;
@@ -8084,7 +8301,42 @@ async function openVod(vod) {
     });
   }
   applyDefaultQualityForFreshPlayback(false);
-  startHlsPlayback(url, true);
+  if (useLocalMp4) {
+    if (state.hls) {
+      state.hls.destroy();
+      state.hls = null;
+    }
+    const video = $('mainVideo');
+    $('videoLoader')?.classList.add('hidden');
+    state.activeHlsUrl = url;
+    if (video) {
+      video.crossOrigin = 'anonymous';
+      video.src = url;
+      if (typeof state.pendingSeekSecs === 'number') {
+        video.addEventListener(
+          'loadedmetadata',
+          () => {
+            if (state.activeHlsUrl === url && typeof state.pendingSeekSecs === 'number') {
+              const dur = Number(video.duration);
+              const target = Number.isFinite(dur) && dur > 10
+                ? Math.max(0, Math.min(dur - 5, state.pendingSeekSecs))
+                : Math.max(0, state.pendingSeekSecs);
+              state.pendingSeekSecs = null;
+              try {
+                video.currentTime = target;
+              } catch (_) {}
+            }
+          },
+          { once: true }
+        );
+      }
+      applyAudioSettings();
+      if (IS_TAB_WINDOW) notifyTabMetaToParent();
+      video.play().catch(() => {});
+    }
+  } else {
+    startHlsPlayback(url, true);
+  }
   if (vod.id && !vod.is_recovered_vod) {
     loadVodChapters(vod.id, Number(vod.length_seconds) || 0);
   }
@@ -11507,11 +11759,13 @@ async function openClip(clip) {
     destroyDvrPreviewPlayer();
     state.pendingSeekSecs = null;
     state.activeVodMeta = null;
+    state.activeClipMeta = clip;
     state.channelTab = 'ABOUT';
     $('dvrDmcaLayer').innerHTML = '';
     $('hudDmcaPill')?.classList.add('hidden');
     $('watchAvatarLive').classList.add('hidden');
     $('watchChannelBar')?.querySelector('.channel-action-group')?.classList.remove('hidden');
+    $('btnWatchDownload')?.classList.remove('hidden');
     $('channelLowerSection')?.classList.remove('hidden');
     $('btnGoLive').classList.remove('hidden');
     syncPipOverlaysForActiveStream();
@@ -11638,6 +11892,7 @@ function buildChannelClipCardEl(c) {
     <div class="thumb-wrap">
       <img class="thumb-img vod-thumb-img" src="${escapeHtml(c.thumbnail_url)}" loading="lazy" alt="" />
       <div class="thumb-badge-tl"><span class="badge-dark">${fmtDurationSecs(c.duration_seconds)}</span></div>
+      <div class="thumb-badge-tr"><button type="button" class="vod-dl-card-btn" data-chclip-dl="1" title="${escapeHtml(t('tt_download_clip'))}">${Icons.download(12)}</button></div>
       <div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('views_count', { n: fmtCompact(c.view_count) }))}</span></div>
       ${ago ? `<div class="thumb-badge-br"><span class="badge-dark">${escapeHtml(ago)}</span></div>` : ''}
     </div>
@@ -11647,7 +11902,23 @@ function buildChannelClipCardEl(c) {
         <div class="card-game">${escapeHtml(c.game_name || c.broadcaster_name)}</div>
       </div>
     </div>`;
-  card.onclick = () => openClip(c);
+  card.querySelector('[data-chclip-dl]')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openDownloadModal({
+      kind: 'clip',
+      slug: c.slug || c.id,
+      video_id: c.slug || c.id,
+      channel_login: c.broadcaster_login || '',
+      channel_name: c.broadcaster_name || c.broadcaster_login || '',
+      title: c.title || 'Clip',
+      thumbnail_url: c.thumbnail_url || '',
+      duration_secs: Math.round(c.duration_seconds || 0),
+    });
+  });
+  card.onclick = (e) => {
+    if (e.target.closest('.vod-dl-card-btn')) return;
+    openClip(c);
+  };
   return card;
 }
 
@@ -11663,14 +11934,17 @@ function buildChannelVodCardEl(v, avatar) {
   const resumePct = viewed && v.length_seconds > 0
     ? Math.max(2, Math.min(100, (viewed.position_secs / v.length_seconds) * 100))
     : 0;
+  const localDl = findFullCompletedDownloadForVod(v.id, v.length_seconds);
   card.innerHTML = `
     <div class="thumb-wrap">
       ${thumbHtml}
       <div class="thumb-badge-tl"><span class="badge-dark vod-dur-badge">${viewed ? `${fmtDurationSecs(viewed.position_secs)} / ` : ''}${fmtDurationSecs(v.length_seconds)}</span></div>
-      ${v.is_sub_only || viewed ? `<div class="thumb-badge-tr">
+      <div class="thumb-badge-tr">
+        ${localDl ? `<span class="badge-downloaded" title="${escapeHtml(t('dl_badge_offline_tip'))}">${Icons.check(12)}</span>` : ''}
         ${v.is_sub_only ? `<span class="badge-sub-only">${Icons.lock(11)} Sub</span>` : ''}
+        ${localDl ? '' : `<button type="button" class="vod-dl-card-btn" data-chvod-dl="1" title="${escapeHtml(t('tt_download_vod'))}">${Icons.download(12)}</button>`}
         ${viewed ? `<button type="button" class="cw-remove-btn" data-vod-rm="${escapeHtml(String(v.id))}" title="${escapeHtml(t('vod_rm_progress_tip'))}">${Icons.x(12)}</button>` : ''}
-      </div>` : ''}
+      </div>
       <div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('views_count', { n: fmtCompact(v.view_count) }))}</span></div>
       ${ago ? `<div class="thumb-badge-br"><span class="badge-dark">${escapeHtml(ago)}</span></div>` : ''}
       ${resumePct > 0 ? `<div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${resumePct.toFixed(1)}%"></div></div>` : ''}
@@ -11681,6 +11955,20 @@ function buildChannelVodCardEl(v, avatar) {
         <div class="card-game">${escapeHtml(v.game_name)}</div>
       </div>
     </div>`;
+  card.querySelector('[data-chvod-dl]')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openDownloadModal({
+      kind: 'vod',
+      video_id: v.id,
+      channel_login: v.channel_login || state.channelProfile?.login || state.activeStream?.channel_login || '',
+      channel_name: v.channel_name || state.channelProfile?.display_name || state.activeStream?.channel_name || '',
+      title: v.title || 'VOD',
+      thumbnail_url: missingThumb ? '' : v.thumbnail_url || '',
+      duration_secs: Number(v.length_seconds) || 0,
+      seek_previews_url: v.seek_previews_url || '',
+      direct_url: v.direct_url || '',
+    });
+  });
   const rmBtn = card.querySelector('.cw-remove-btn[data-vod-rm]');
   if (rmBtn) {
     rmBtn.onclick = async (e) => {
@@ -11706,7 +11994,7 @@ function buildChannelVodCardEl(v, avatar) {
     duration: v.length_seconds,
   });
   card.onclick = (e) => {
-    if (e.target.closest('.cw-remove-btn')) return;
+    if (e.target.closest('.cw-remove-btn, .vod-dl-card-btn')) return;
     stopCardHoverPreview();
     const curViewed = getViewedVodProgress(v.id);
     openVod(curViewed ? { ...v, resume_position_secs: curViewed.position_secs } : v);
@@ -22689,6 +22977,8 @@ function buildSettingsSearchIndex() {
     { key: 'hide_sim', cat: 'general', sub: 'sidebar', title: t('set_hide_sim'), desc: t('set_hide_sim_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
     { key: 'sb_streaks_hype', cat: 'general', sub: 'sidebar', title: t('set_sb_streaks_hype'), desc: t('set_sb_streaks_hype_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
     { key: 'sb_nav_tabs', cat: 'general', sub: 'sidebar', title: t('set_sb_nav_tabs'), desc: t('set_sb_nav_tabs_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'following_tabs', cat: 'general', sub: 'sidebar', title: t('set_following_tabs'), desc: t('set_following_tabs_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
+    { key: 'download_dir', cat: 'general', sub: 'sidebar', title: t('set_download_dir'), desc: t('set_download_dir_desc'), crumb: crumb('general', 'set_sub_sidebar_notifs') },
     // General - Hidden
     { key: 'hidden_cats', cat: 'general', sub: 'hidden', title: t('set_sec_hidden_cats', { n: (state.config?.ui?.hidden_categories || []).length }), desc: t('set_hidden_cats_desc'), crumb: crumb('general', 'set_sub_hidden') },
     { key: 'hidden_chs', cat: 'general', sub: 'hidden', title: t('set_sec_hidden_chs', { n: (state.config?.ui?.hidden_channels || []).length }), desc: t('set_hidden_chs_desc'), crumb: crumb('general', 'set_sub_hidden') },
@@ -23078,6 +23368,22 @@ function renderSettingsPane() {
               .join('')}
           </div>
         </div>
+        ${settingRow(
+          Icons.heart(15),
+          'tone-accent',
+          escapeHtml(t('set_following_tabs')),
+          escapeHtml(t('set_following_tabs_desc')),
+          `<button type="button" id="btnSettingsCustomizeFollowing" class="btn secondary small">${Icons.sliders(13)}<span>${escapeHtml(t('ftabs_customize_btn'))}</span></button>`,
+          'following_tabs'
+        )}
+        ${settingRow(
+          Icons.download(15),
+          'tone-green',
+          escapeHtml(t('set_download_dir')),
+          escapeHtml(c.ui.download_dir || state.defaultDownloadDir || t('set_download_dir_desc')),
+          `<button type="button" id="btnSettingsPickDlDir" class="btn secondary small">${Icons.folder(13)}<span>${escapeHtml(t('dl_change_folder'))}</span></button>`,
+          'download_dir'
+        )}
       </div>`;
     } else {
       bodyHtml = `<div class="settings-group">
@@ -23133,6 +23439,7 @@ function renderSettingsPane() {
       c.ui.language = e.target.value;
       await persistConfig();
       await applyLanguageFromConfig();
+  applyFollowingTabsLayout();
       syncDesktopPrefs();
       renderMainNav();
       renderSettingsNav();
@@ -23225,6 +23532,11 @@ function renderSettingsPane() {
         renderMainNav();
         renderSettingsPane();
       };
+    });
+    $('btnSettingsCustomizeFollowing')?.addEventListener('click', () => openFollowingCustomizeModal());
+    $('btnSettingsPickDlDir')?.addEventListener('click', async () => {
+      const picked = await pickDownloadFolder();
+      if (picked) renderSettingsPane();
     });
     pane.querySelectorAll('[data-unhide-cat]').forEach((b) => {
       b.onclick = () => unhideCategoryByName(b.dataset.unhideCat);
@@ -28780,8 +29092,14 @@ async function onSecondTick() {
           const curPos = Math.floor(video.currentTime || 0);
           if (curPos >= 15 && now - (state.lastVodSyncAt || 0) >= 20_000) {
             state.lastVodSyncAt = now;
+            const vidClean = String(state.activeStream.stream_id).replace(/^v/i, '').trim();
+            const durClean = Math.floor(
+              Number(state.activeVodMeta?.duration_secs) ||
+              (Number.isFinite(video.duration) ? video.duration : 0)
+            );
+            recordLocalVodProgress(vidClean, curPos, durClean);
             invoke('update_viewed_video_position', {
-              videoId: String(state.activeStream.stream_id),
+              videoId: vidClean,
               positionSecs: curPos,
             }).catch(() => {});
           }
@@ -29040,6 +29358,14 @@ function bindTauriEvents() {
     if (state.view === 'following') renderFollowingPage();
     if (state.view === 'stats') loadDashboard();
     if (state.view === 'settings') renderSettingsPane();
+  });
+
+  listen('download-progress', (ev) => {
+    handleDownloadProgressEvent(ev.payload);
+  });
+
+  listen('ffmpeg-install-progress', (ev) => {
+    handleFfmpegInstallProgress(ev.payload);
   });
 
   listen('pip-ready', () => {
@@ -29551,6 +29877,7 @@ function bindEvents() {
 
   $('btnAccount').onclick = (e) => {
     e.stopPropagation();
+    $('downloadsPopover')?.classList.add('hidden');
     $('dropsPopover')?.classList.add('hidden');
     $('whispersPopover')?.classList.add('hidden');
     const dd = $('accountDropdown');
@@ -30279,6 +30606,53 @@ function bindEvents() {
   $('homeCustomizeModal')?.addEventListener('click', (e) => {
     if (e.target === $('homeCustomizeModal')) $('homeCustomizeModal').classList.add('hidden');
   });
+  $('btnCustomizeFollowing')?.addEventListener('click', () => openFollowingCustomizeModal());
+  $('btnCloseFollowingCustomize')?.addEventListener('click', () => $('followingCustomizeModal')?.classList.add('hidden'));
+  $('followingCustomizeModal')?.addEventListener('click', (e) => {
+    if (e.target === $('followingCustomizeModal')) $('followingCustomizeModal').classList.add('hidden');
+  });
+  $('btnCloseVodDownload')?.addEventListener('click', () => $('vodDownloadModal')?.classList.add('hidden'));
+  $('vodDownloadModal')?.addEventListener('click', (e) => {
+    if (e.target === $('vodDownloadModal')) $('vodDownloadModal').classList.add('hidden');
+  });
+  $('btnDlPickFolder')?.addEventListener('click', () => pickDownloadFolder());
+  $('swDlRemuxMp4')?.addEventListener('click', async () => {
+    const next = !Boolean(state.config?.ui?.download_remux_mp4);
+    state.config.ui.download_remux_mp4 = next;
+    await persistConfig();
+    renderDownloadsUi();
+  });
+  $('btnInstallFfmpeg')?.addEventListener('click', () => startFfmpegInstall());
+  $('btnWatchDownload')?.addEventListener('click', () => {
+    const curSec = Math.max(0, Math.floor($('mainVideo')?.currentTime || 0));
+    if (state.activeClipMeta) {
+      const cl = state.activeClipMeta;
+      openDownloadModal({
+        kind: 'clip',
+        slug: cl.slug || cl.id,
+        video_id: cl.slug || cl.id,
+        channel_login: cl.broadcaster_login || state.activeStream?.channel_login || '',
+        channel_name: cl.broadcaster_name || state.activeStream?.channel_name || '',
+        title: cl.title || state.activeStream?.title || 'Clip',
+        thumbnail_url: cl.thumbnail_url || '',
+        duration_secs: Math.round(cl.duration_seconds || cl.duration_secs || 0),
+      });
+    } else if (state.activeVodMeta && !state.activeVodMeta.is_local_download) {
+      const vm = state.activeVodMeta;
+      openDownloadModal({
+        kind: 'vod',
+        video_id: vm.id || state.activeStream?.stream_id || '',
+        channel_login: vm.channel_login || state.activeStream?.channel_login || '',
+        channel_name: vm.channel_name || state.activeStream?.channel_name || '',
+        title: vm.title || state.activeStream?.title || 'VOD',
+        thumbnail_url: vm.thumbnail_url || state.activeStream?.thumbnail_url || '',
+        duration_secs: vm.duration_secs || Math.floor($('mainVideo')?.duration || 0),
+        seek_previews_url: vm.seek_previews_url || '',
+        direct_url: vm.direct_url || '',
+        current_secs: curSec,
+      });
+    }
+  });
   $('btnChProfRecoverVod')?.addEventListener('click', () => {
     const cp = state.channelProfile;
     if (!cp?.login) return;
@@ -30435,6 +30809,8 @@ function bindEvents() {
         const cg = $('followingClipsGrid');
         if (cg) cg.dataset.gridSig = '';
         await loadFollowingClips(true, false);
+      } else if (state.followingTab === 'downloads') {
+        await loadDownloads();
       }
     });
   $('statsPeriodSeg')?.querySelectorAll('.seg-btn').forEach((b) => {
@@ -30677,7 +31053,7 @@ function bindEvents() {
       invoke('popout_play_state', { channel_login: state.activeStream.channel_login, paused: true }).catch(() => {});
     }
   });
-  video.addEventListener('seeked', () => { syncDiscordRichPresence(); notifyChatReplayPosition(); });
+  video.addEventListener('seeked', () => { syncDiscordRichPresence(); notifyChatReplayPosition(); flushVodProgressNow(); });
   video.addEventListener('ratechange', () => {
     const r = video.playbackRate || 1.0;
     if (r > (state.maxRateSinceDropLog || 1.0)) state.maxRateSinceDropLog = r;
@@ -33159,9 +33535,25 @@ function bindEvents() {
     }
   });
 
-  // Topbar Drops & Whispers buttons
+  // Topbar Downloads, Drops & Whispers buttons
+  $('btnTopDownloads')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = $('downloadsPopover');
+    if (!pop) return;
+    $('dropsPopover')?.classList.add('hidden');
+    $('whispersPopover')?.classList.add('hidden');
+    $('accountDropdown')?.classList.add('hidden');
+    if (pop.classList.contains('hidden')) {
+      renderDownloadsPopover();
+      pop.classList.remove('hidden');
+      loadDownloads();
+    } else {
+      pop.classList.add('hidden');
+    }
+  });
   $('btnTopDrops')?.addEventListener('click', (e) => {
     e.stopPropagation();
+    $('downloadsPopover')?.classList.add('hidden');
     const pop = $('dropsPopover');
     if (!pop) return;
     if (pop.classList.contains('hidden')) {
@@ -33174,6 +33566,7 @@ function bindEvents() {
     e.stopPropagation();
     const pop = $('whispersPopover');
     if (!pop) return;
+    $('downloadsPopover')?.classList.add('hidden');
     $('dropsPopover')?.classList.add('hidden');
     $('accountDropdown')?.classList.add('hidden');
     if (pop.classList.contains('hidden')) {
@@ -33229,6 +33622,7 @@ function bindEvents() {
       $('vodChaptersMenu')?.classList.add('hidden');
       $('accountDropdown').classList.add('hidden');
       $('msGroupsPopover').classList.add('hidden');
+      $('downloadsPopover')?.classList.add('hidden');
       $('dropsPopover')?.classList.add('hidden');
       $('whispersPopover')?.classList.add('hidden');
     }
@@ -33873,7 +34267,7 @@ function renderHomeDashboardDom() {
     } else if (id === 'resume') {
       const list = (state.viewedVods || []).slice(0, 6);
       if (!list.length) continue;
-      const sig = `${langKey}|` + list.map((v) => `${v.id}:${v.position_secs}:${v.duration_secs}`).join(',');
+      const sig = `${langKey}|` + list.map((v) => `${v.id}:${v.position_secs}:${v.duration_secs}:${findFullCompletedDownloadForVod(v.id, v.duration_secs)?.id || ''}`).join(',');
       const liveByLoginResume = new Map((state.followedLive || []).map((s) => [(s.channel_login || '').toLowerCase(), s]));
       reuseOrBuild(id, sig, () => {
         const sec = makeRowShell(id, sig, meta);
@@ -33885,10 +34279,14 @@ function renderHomeDashboardDom() {
             const liveMatch = liveByLoginResume.get((v.channel_login || '').toLowerCase());
             const thumbUrl = resolveVodThumbUrl(v, liveMatch);
             const av = v.avatar_url || liveMatch?.avatar_url || findKnownAvatar(v.channel_login);
+            const localDl = findFullCompletedDownloadForVod(v.id, v.duration_secs);
             return `<article class="stream-card vod-card" data-dash-vod="${idx}">
               <div class="thumb-wrap">
                 ${thumbUrl ? `<img class="thumb-img dash-vod-img" src="${escapeHtml(thumbUrl)}" data-fallback-av="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : blurredAvatarPlaceholderHtml(av)}
-                <button type="button" class="cw-remove-btn" data-dash-cw-rm="${escapeHtml(String(v.id))}" title="${escapeHtml(t('cw_remove_tip'))}">${Icons.x(13)}</button>
+                <div class="thumb-badge-tr">
+                  ${localDl ? `<span class="badge-downloaded" title="${escapeHtml(t('dl_badge_offline_tip'))}">${Icons.check(12)}</span>` : ''}
+                  <button type="button" class="cw-remove-btn" data-dash-cw-rm="${escapeHtml(String(v.id))}" title="${escapeHtml(t('cw_remove_tip'))}">${Icons.x(13)}</button>
+                </div>
                 <div class="thumb-badge-br"><span class="badge-dark">${fmtDurationSecs(v.position_secs)} / ${fmtDurationSecs(v.duration_secs)}</span></div>
                 <div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${pct.toFixed(1)}%"></div></div>
               </div>
@@ -33990,7 +34388,7 @@ function renderHomeDashboardDom() {
       const list = (state.dashRecentVods || []).slice(0, 6);
       if (!list.length) continue;
       const liveByLogin = new Map((state.followedLive || []).map((s) => [(s.channel_login || '').toLowerCase(), s]));
-      const sig = `${langKey}|` + list.map((v) => `${v.id}:${v.thumbnail_url || ''}:${getViewedVodProgress(v.id)?.position_secs || 0}`).join(',');
+      const sig = `${langKey}|` + list.map((v) => `${v.id}:${v.thumbnail_url || ''}:${getViewedVodProgress(v.id)?.position_secs || 0}:${findFullCompletedDownloadForVod(v.id, v.duration_secs || v.length_seconds)?.id || ''}`).join(',');
       reuseOrBuild(id, sig, () => {
         const sec = makeRowShell(id, sig, meta);
         const grid = document.createElement('div');
@@ -34005,11 +34403,16 @@ function renderHomeDashboardDom() {
             const viewed = getViewedVodProgress(v.id);
             const resumePct = viewed && dur > 0 ? Math.max(2, Math.min(100, (viewed.position_secs / dur) * 100)) : 0;
             const ago = fmtRelativeAgo(v.created_at);
+            const localDl = findFullCompletedDownloadForVod(v.id, dur);
             return `<article class="stream-card vod-card" data-dash-fvod="${idx}">
               <div class="thumb-wrap">
                 ${thumbUrl ? `<img class="thumb-img dash-vod-img" src="${escapeHtml(thumbUrl)}" data-fallback-av="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : blurredAvatarPlaceholderHtml(av)}
                 <div class="thumb-badge-tl"><span class="badge-dark">${viewed ? `${fmtDurationSecs(viewed.position_secs)} / ` : ''}${fmtDurationSecs(dur)}</span></div>
-                ${v.is_sub_only ? `<div class="thumb-badge-tr"><span class="badge-sub-only">${Icons.lock(11)} Sub</span></div>` : ''}
+                <div class="thumb-badge-tr">
+                  ${localDl ? `<span class="badge-downloaded" title="${escapeHtml(t('dl_badge_offline_tip'))}">${Icons.check(12)}</span>` : ''}
+                  ${v.is_sub_only ? `<span class="badge-sub-only">${Icons.lock(11)} Sub</span>` : ''}
+                  ${localDl ? '' : `<button type="button" class="vod-dl-card-btn" data-dash-fvod-dl="${idx}" title="${escapeHtml(t('tt_download_vod'))}">${Icons.download(12)}</button>`}
+                </div>
                 ${v.view_count ? `<div class="thumb-badge-bl"><span class="badge-dark">${escapeHtml(t('unit_views', { n: fmtCompact(v.view_count) }))}</span></div>` : ''}
                 ${ago ? `<div class="thumb-badge-br"><span class="badge-dark">${escapeHtml(ago)}</span></div>` : ''}
                 ${resumePct > 0 ? `<div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${resumePct.toFixed(1)}%"></div></div>` : ''}
@@ -34040,7 +34443,22 @@ function renderHomeDashboardDom() {
             animatedPreview: v.animated_preview_url,
             duration: v.duration_secs || v.length_seconds || 0,
           });
-          card.onclick = () => {
+          card.querySelector('[data-dash-fvod-dl]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openDownloadModal({
+              kind: 'vod',
+              video_id: v.id,
+              channel_login: v.channel_login,
+              channel_name: v.channel_name || v.channel_login,
+              title: v.title || 'VOD',
+              thumbnail_url: resolveVodThumbUrl(v, liveByLogin.get((v.channel_login || '').toLowerCase())) || '',
+              duration_secs: v.duration_secs || v.length_seconds || 0,
+              seek_previews_url: v.seek_previews_url || '',
+              direct_url: v.direct_url || '',
+            });
+          });
+          card.onclick = (e) => {
+            if (e.target.closest('.vod-dl-card-btn')) return;
             stopCardHoverPreview();
             const curViewed = getViewedVodProgress(v.id);
             openVod(curViewed ? { ...v, resume_position_secs: curViewed.position_secs } : v);
@@ -34063,6 +34481,7 @@ function renderHomeDashboardDom() {
             return `<article class="stream-card" data-dash-clip="${idx}">
               <div class="thumb-wrap">
                 <img class="thumb-img" src="${escapeHtml(cl.thumbnail_url || '')}" loading="lazy" alt="" />
+                <div class="thumb-badge-tr"><button type="button" class="vod-dl-card-btn" data-dash-clip-dl="${idx}" title="${escapeHtml(t('tt_download_clip'))}">${Icons.download(12)}</button></div>
                 <div class="thumb-badge-br"><span class="badge-dark">${Math.round(cl.duration_secs || cl.duration_seconds || 0)}s · ${escapeHtml(t('unit_views', { n: fmtCompact(cl.view_count) }))}</span></div>
               </div>
               <div class="card-body">
@@ -34076,7 +34495,24 @@ function renderHomeDashboardDom() {
           })
           .join('');
         grid.querySelectorAll('[data-dash-clip]').forEach((card) => {
-          card.onclick = () => openClip(list[Number(card.dataset.dashClip)]);
+          const cl = list[Number(card.dataset.dashClip)];
+          card.querySelector('[data-dash-clip-dl]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openDownloadModal({
+              kind: 'clip',
+              slug: cl.slug || cl.id,
+              video_id: cl.slug || cl.id,
+              channel_login: cl.broadcaster_login || '',
+              channel_name: cl.broadcaster_name || cl.broadcaster_login || '',
+              title: cl.title || 'Clip',
+              thumbnail_url: cl.thumbnail_url || '',
+              duration_secs: Math.round(cl.duration_secs || cl.duration_seconds || 0),
+            });
+          });
+          card.onclick = (e) => {
+            if (e.target.closest('.vod-dl-card-btn')) return;
+            openClip(cl);
+          };
         });
         sec.appendChild(grid);
         return sec;
@@ -35640,6 +36076,10 @@ function initStreamTabsController() {
     isFollowedLiveLoaded: () => Boolean(state.followedLiveLoaded),
     getTopStreams: () => state.topStreams || [],
     getAvatarCache: () => state.avatarCache || {},
+    getDownloads: () => state.downloads || [],
+    syncVodProgress: (videoId, posSecs, durSecs) => {
+      applySyncedVodProgressInMain(videoId, posSecs, durSecs);
+    },
     syncMeta: (tabId, patch = {}) => {
       const tb = (state.streamTabs || []).find((x) => x.id === tabId);
       if (!tb) return;
@@ -35744,6 +36184,7 @@ function initStreamTabsController() {
     dismissPopovers: () => {
       hideStreamContextMenu();
       $('accountDropdown')?.classList.add('hidden');
+      $('downloadsPopover')?.classList.add('hidden');
       $('dropsPopover')?.classList.add('hidden');
       $('whispersPopover')?.classList.add('hidden');
     },
@@ -36584,6 +37025,8 @@ function handleTabActionFromChild(payload = {}) {
     if (state.view === 'following') renderFollowingPage();
     loadFollowedLive();
     loadSidebarExtras();
+  } else if (act === 'open_download_modal' && payload.item) {
+    openDownloadModal(payload.item);
   } else if (act === 'open_channel' && payload.login) {
     hideStreamTabsStageForBackground();
     openChannelProfile({
@@ -36592,5 +37035,991 @@ function handleTabActionFromChild(payload = {}) {
       channel_id: String(payload.channel_id || ''),
       avatar_url: String(payload.avatar_url || ''),
     });
+  }
+}
+
+// ==================== FOLLOWING TABS ICONS & CUSTOMIZATION (v0.4.0) ====================
+const DEFAULT_FOLLOWING_TABS = [
+  { id: 'live', enabled: true },
+  { id: 'vods', enabled: true },
+  { id: 'clips', enabled: true },
+  { id: 'channels', enabled: true },
+  { id: 'categories', enabled: true },
+  { id: 'continue', enabled: true },
+  { id: 'downloads', enabled: true },
+];
+
+function getFollowingTabMeta(id) {
+  switch (id) {
+    case 'live':
+      return { title: t('tab_live'), icon: () => Icons.radio(14) };
+    case 'vods':
+      return { title: t('tab_vods'), icon: () => Icons.film(14) };
+    case 'clips':
+      return { title: t('tab_clips'), icon: () => Icons.clip(14) };
+    case 'channels':
+      return { title: t('tab_channels'), icon: () => Icons.users(14) };
+    case 'categories':
+      return { title: t('tab_categories'), icon: () => Icons.grid(14) };
+    case 'continue':
+      return { title: t('tab_continue'), icon: () => Icons.clock(14) };
+    case 'downloads':
+      return { title: t('tab_downloads'), icon: () => Icons.download(14) };
+    default:
+      return { title: id, icon: () => Icons.grid(14) };
+  }
+}
+
+function getNormalizedFollowingTabs() {
+  const saved = Array.isArray(state.config?.ui?.following_tabs) ? state.config.ui.following_tabs : [];
+  const validIds = new Set(DEFAULT_FOLLOWING_TABS.map((x) => x.id));
+  const out = [];
+  const seen = new Set();
+  for (const entry of saved) {
+    const id = String(entry?.id || '').trim();
+    if (!validIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, enabled: entry.enabled !== false });
+  }
+  for (const def of DEFAULT_FOLLOWING_TABS) {
+    if (!seen.has(def.id)) {
+      out.push({ id: def.id, enabled: def.enabled });
+    }
+  }
+  if (!out.some((x) => x.enabled)) {
+    out[0].enabled = true;
+  }
+  return out;
+}
+
+function applyFollowingTabsLayout() {
+  const bar = $('followingTabs');
+  if (!bar) return;
+  const tabs = getNormalizedFollowingTabs();
+  const btnById = new Map();
+  bar.querySelectorAll('.search-tab[data-ftab]').forEach((btn) => {
+    const id = btn.dataset.ftab;
+    btnById.set(id, btn);
+    const icoSlot = btn.querySelector('[data-ftab-ico]');
+    if (icoSlot) {
+      icoSlot.innerHTML = getFollowingTabMeta(id).icon();
+    }
+  });
+  for (const entry of tabs) {
+    const btn = btnById.get(entry.id);
+    if (!btn) continue;
+    btn.classList.toggle('hidden', !entry.enabled);
+    bar.appendChild(btn);
+  }
+  const firstVisible = tabs.find((x) => x.enabled)?.id || 'live';
+  if (state.config) {
+    if (!state.followingTabInitialized) {
+      state.followingTabInitialized = true;
+      state.followingTab = firstVisible;
+    } else {
+      const curEntry = tabs.find((x) => x.id === state.followingTab);
+      if (!curEntry || !curEntry.enabled) {
+        state.followingTab = firstVisible;
+      }
+    }
+  }
+}
+
+function openFollowingCustomizeModal() {
+  const modal = $('followingCustomizeModal');
+  const body = $('followingCustomizeBody');
+  if (!modal || !body) return;
+  const tabs = getNormalizedFollowingTabs();
+  state.config.ui.following_tabs = tabs;
+
+  body.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
+      <span style="font-size:12px;color:var(--muted)">${escapeHtml(t('ftabs_cust_hint'))}</span>
+      <button type="button" id="btnFtabsReset" class="btn secondary small">${escapeHtml(t('default_lbl'))}</button>
+    </div>
+    <div class="proxy-list" id="followingCustList">
+      ${tabs
+        .map((entry, i) => {
+          const m = getFollowingTabMeta(entry.id);
+          return `<div class="proxy-item-row ${entry.enabled ? '' : 'disabled'}" data-ftab-idx="${i}">
+            <span class="proxy-drag-handle" title="${escapeHtml(t('drag_reorder'))}">⋮⋮</span>
+            <span class="proxy-rank">#${i + 1}</span>
+            <span class="setting-ico" style="width:28px;height:28px">${m.icon()}</span>
+            <div class="proxy-info">
+              <div class="proxy-name-line">
+                <span class="proxy-name">${escapeHtml(m.title)}</span>
+              </div>
+            </div>
+            <div class="proxy-controls">
+              <button type="button" class="switch ${entry.enabled ? 'on' : ''}" data-ftab-toggle="${i}"></button>
+            </div>
+          </div>`;
+        })
+        .join('')}
+    </div>`;
+
+  modal.classList.remove('hidden');
+
+  body.querySelectorAll('[data-ftab-toggle]').forEach((sw) => {
+    sw.onclick = async () => {
+      const idx = Number(sw.dataset.ftabToggle);
+      const item = tabs[idx];
+      if (!item) return;
+      const enabledCount = tabs.filter((x) => x.enabled).length;
+      if (item.enabled && enabledCount <= 1) {
+        showToast(t('ftabs_min_one'));
+        return;
+      }
+      item.enabled = !item.enabled;
+      state.config.ui.following_tabs = tabs;
+      await persistConfig();
+      applyFollowingTabsLayout();
+      if (state.view === 'following') renderFollowingPage();
+      openFollowingCustomizeModal();
+    };
+  });
+
+  $('btnFtabsReset').onclick = async () => {
+    state.config.ui.following_tabs = DEFAULT_FOLLOWING_TABS.map((x) => ({ ...x }));
+    await persistConfig();
+    applyFollowingTabsLayout();
+    if (state.view === 'following') renderFollowingPage();
+    openFollowingCustomizeModal();
+    showToast(t('ftabs_reset_toast'));
+  };
+
+  // Smooth FLIP drag-and-drop reorder (same UX as Home Dashboard customize modal)
+  const listBox = $('followingCustList');
+  listBox?.querySelectorAll('.proxy-drag-handle').forEach((handle) => {
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const row = handle.closest('.proxy-item-row');
+      if (!row) return;
+      e.preventDefault();
+      const dragIdx = Number(row.dataset.ftabIdx);
+      const startRect = row.getBoundingClientRect();
+      const startY = e.clientY;
+      const startTop = startRect.top;
+      const placeholder = document.createElement('div');
+      placeholder.className = 'proxy-drop-placeholder';
+      placeholder.style.height = `${startRect.height}px`;
+      row.parentNode.insertBefore(placeholder, row.nextSibling);
+      row.classList.add('drag-floating');
+      row.style.left = `${startRect.left}px`;
+      row.style.top = `${startTop}px`;
+      row.style.width = `${startRect.width}px`;
+      row.style.height = `${startRect.height}px`;
+      document.body.style.userSelect = 'none';
+      document.body.style.cursor = 'grabbing';
+
+      const getSibs = () => Array.from(listBox.querySelectorAll('.proxy-item-row:not(.drag-floating)'));
+      const movePh = (beforeNode) => {
+        if (beforeNode === placeholder || beforeNode === placeholder.nextSibling) return;
+        const sibs = getSibs();
+        const beforeTops = new Map(sibs.map((s) => [s, s.getBoundingClientRect().top]));
+        if (beforeNode) listBox.insertBefore(placeholder, beforeNode);
+        else listBox.appendChild(placeholder);
+        sibs.forEach((s) => {
+          const dy = beforeTops.get(s) - s.getBoundingClientRect().top;
+          if (Math.abs(dy) > 0.5) {
+            s.style.transition = 'none';
+            s.style.transform = `translateY(${dy}px)`;
+            void s.offsetHeight;
+            s.style.transition = 'transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1)';
+            s.style.transform = '';
+          }
+        });
+      };
+      const onMove = (ev) => {
+        ev.preventDefault();
+        const dy = ev.clientY - startY;
+        row.style.top = `${startTop + dy}px`;
+        const cy = startTop + dy + startRect.height / 2;
+        const sibs = getSibs();
+        let placed = false;
+        for (const s of sibs) {
+          const r = s.getBoundingClientRect();
+          if (cy < r.top + r.height / 2) {
+            movePh(s);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) movePh(null);
+      };
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointercancel', onCancel);
+        document.body.style.userSelect = '';
+        document.body.style.cursor = '';
+        row.classList.remove('drag-floating');
+        row.style.left = row.style.top = row.style.width = row.style.height = '';
+      };
+      const onCancel = () => {
+        cleanup();
+        placeholder.remove();
+        openFollowingCustomizeModal();
+      };
+      const onUp = async () => {
+        const ordered = Array.from(listBox.children).filter(
+          (el) => el === placeholder || (el.classList.contains('proxy-item-row') && el !== row)
+        );
+        const finalIdx = ordered.indexOf(placeholder);
+        cleanup();
+        placeholder.remove();
+        if (finalIdx >= 0 && finalIdx !== dragIdx) {
+          const [moved] = tabs.splice(dragIdx, 1);
+          tabs.splice(finalIdx, 0, moved);
+          state.config.ui.following_tabs = tabs;
+          await persistConfig();
+          applyFollowingTabsLayout();
+          if (state.view === 'following') renderFollowingPage();
+        }
+        openFollowingCustomizeModal();
+      };
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp, { once: true });
+      window.addEventListener('pointercancel', onCancel, { once: true });
+    });
+  });
+}
+
+// ==================== NATIVE VOD & CLIP DOWNLOADER UI (v0.4.0) ====================
+function formatBytesHuman(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatSecsToHms(totalSecs) {
+  const s = Math.max(0, Math.floor(Number(totalSecs) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+function parseHmsToSecs(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return 0;
+  const parts = clean.split(':').map((p) => Number(p.trim()));
+  if (parts.some((x) => !Number.isFinite(x) || x < 0)) return null;
+  if (parts.length === 1) return Math.floor(parts[0]);
+  if (parts.length === 2) return Math.floor(parts[0] * 60 + parts[1]);
+  if (parts.length === 3) return Math.floor(parts[0] * 3600 + parts[1] * 60 + parts[2]);
+  return null;
+}
+
+async function ensureDefaultDownloadDir() {
+  if (state.defaultDownloadDir) return state.defaultDownloadDir;
+  try {
+    state.defaultDownloadDir = (await invoke('get_default_download_dir')) || '';
+  } catch (_) {}
+  return state.defaultDownloadDir;
+}
+
+async function pickDownloadFolder() {
+  try {
+    const cur = state.config?.ui?.download_dir || (await ensureDefaultDownloadDir()) || '';
+    const picked = await invoke('pick_download_folder', { default_path: cur });
+    if (picked) {
+      state.config.ui.download_dir = picked;
+      await persistConfig();
+      renderDownloadsUi();
+      return picked;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function getKnownDownloads() {
+  if (IS_TAB_WINDOW) {
+    try {
+      const parentList = getTabParentBridge()?.getDownloads?.();
+      if (Array.isArray(parentList)) return parentList;
+    } catch (_) {}
+  }
+  return state.downloads || [];
+}
+
+function isFullVodDownload(d) {
+  if (!d || d.kind !== 'vod' || d.status !== 'completed' || d.file_exists === false) return false;
+  const from = Number(d.from_secs) || 0;
+  const to = Number(d.to_secs) || 0;
+  const dur = Number(d.duration_secs) || 0;
+  return from === 0 && (to === 0 || (dur > 0 && to + 15 >= dur));
+}
+
+function findFullCompletedDownloadForVod(videoId, expectedDurationSecs = 0) {
+  const cleanId = String(videoId || '').replace(/^v/i, '').trim();
+  if (!cleanId) return null;
+  const expectedDur = Number(expectedDurationSecs) || 0;
+  const list = getKnownDownloads();
+  return (
+    list.find((d) => {
+      if (!isFullVodDownload(d)) return false;
+      if (String(d.video_id || '').replace(/^v/i, '').trim() !== cleanId) return false;
+      if (expectedDur > 0) {
+        const dlDur = Number(d.duration_secs) || 0;
+        // If Twitch's VOD grew >60s longer after download (e.g. downloaded while stream was still live),
+        // don't hijack the full online VOD with the shorter snapshot!
+        if (dlDur > 0 && dlDur + 60 < expectedDur) return false;
+      }
+      return true;
+    }) || null
+  );
+}
+
+function refreshVisibleVodDownloadedBadges() {
+  if (IS_POPOUT_WINDOW) return;
+  if (state.view === 'following') {
+    if (state.followingTab === 'vods') renderFollowingVodsGrid(false);
+    else if (state.followingTab === 'continue') renderContinueWatchingGrid();
+  } else if (state.view === 'dashboard' && typeof renderHomeDashboardDom === 'function') {
+    renderHomeDashboardDom();
+  }
+}
+
+async function refreshFfmpegStatus() {
+  if (IS_POPOUT_WINDOW) return;
+  try {
+    const st = await invoke('get_ffmpeg_status');
+    if (st && typeof st.available === 'boolean') {
+      state.ffmpegStatus = st;
+      if (!st.installing && state.ffmpegInstallState?.stage !== 'done') {
+        state.ffmpegInstallState = null;
+      }
+      renderFfmpegToolbarControl();
+    }
+  } catch (_) {}
+}
+
+function renderFfmpegToolbarControl() {
+  const toggleWrap = $('dlRemuxToggleWrap');
+  const remuxSw = $('swDlRemuxMp4');
+  const installBtn = $('btnInstallFfmpeg');
+  const progWrap = $('dlFfmpegProgressWrap');
+  const progText = $('dlFfmpegProgText');
+  const progFill = $('dlFfmpegProgFill');
+  const hintEl = $('dlFfmpegHint');
+  if (hintEl) hintEl.textContent = t('dl_remux_mp4_hint');
+
+  const inst = state.ffmpegInstallState;
+  const st = state.ffmpegStatus;
+
+  if (inst && (inst.stage === 'downloading' || inst.stage === 'extracting')) {
+    toggleWrap?.classList.add('hidden');
+    installBtn?.classList.add('hidden');
+    progWrap?.classList.remove('hidden');
+    const pct = Math.max(0, Math.min(100, Math.round(Number(inst.progress_pct) || 0)));
+    if (progText) {
+      progText.textContent = inst.stage === 'extracting'
+        ? t('dl_ffmpeg_extracting')
+        : t('dl_ffmpeg_downloading', { pct: String(pct) });
+    }
+    if (progFill) progFill.style.width = `${pct}%`;
+    return;
+  }
+
+  progWrap?.classList.add('hidden');
+
+  if (st && st.available) {
+    installBtn?.classList.add('hidden');
+    toggleWrap?.classList.remove('hidden');
+    if (toggleWrap) toggleWrap.title = t('dl_remux_mp4_hint');
+    if (remuxSw) remuxSw.classList.toggle('on', Boolean(state.config?.ui?.download_remux_mp4));
+  } else if (st && !st.available) {
+    toggleWrap?.classList.add('hidden');
+    if (installBtn) {
+      installBtn.classList.remove('hidden');
+      installBtn.disabled = false;
+      installBtn.innerHTML = `${Icons.download(13)}<span>${escapeHtml(t('dl_install_ffmpeg'))}</span>`;
+      installBtn.title = t('dl_install_ffmpeg_tip');
+    }
+  } else {
+    // Still checking status
+    toggleWrap?.classList.add('hidden');
+    installBtn?.classList.add('hidden');
+  }
+}
+
+async function startFfmpegInstall() {
+  if (state.ffmpegInstallState && ['downloading', 'extracting'].includes(state.ffmpegInstallState.stage)) return;
+  state.ffmpegInstallState = { stage: 'downloading', progress_pct: 1 };
+  renderFfmpegToolbarControl();
+  try {
+    const res = await invoke('install_ffmpeg');
+    if (res && res.started === false && res.status?.available) {
+      state.ffmpegStatus = res.status;
+      state.ffmpegInstallState = null;
+      renderFfmpegToolbarControl();
+    }
+  } catch (err) {
+    state.ffmpegInstallState = null;
+    renderFfmpegToolbarControl();
+    showToast(t('dl_ffmpeg_failed_toast', { err: String(err) }));
+  }
+}
+
+function handleFfmpegInstallProgress(ev) {
+  if (!ev || !ev.stage) return;
+  if (ev.stage === 'done') {
+    state.ffmpegInstallState = null;
+    state.ffmpegStatus = { available: true, source: 'managed', path: '', installing: false };
+    renderFfmpegToolbarControl();
+    showToast(t('dl_ffmpeg_installed_toast'));
+    refreshFfmpegStatus();
+  } else if (ev.stage === 'error') {
+    state.ffmpegInstallState = null;
+    renderFfmpegToolbarControl();
+    showToast(t('dl_ffmpeg_failed_toast', { err: ev.error || 'Unknown error' }));
+  } else {
+    state.ffmpegInstallState = {
+      stage: ev.stage,
+      progress_pct: Number(ev.progress_pct) || 0,
+      bytes_downloaded: Number(ev.bytes_downloaded) || 0,
+      total_bytes: Number(ev.total_bytes) || 0,
+    };
+    renderFfmpegToolbarControl();
+  }
+}
+
+async function loadDownloads() {
+  if (IS_POPOUT_WINDOW) return;
+  try {
+    await ensureDefaultDownloadDir();
+    const list = await invoke('list_downloads');
+    state.downloads = Array.isArray(list) ? list : [];
+    state.downloadsLoaded = true;
+    refreshFfmpegStatus();
+    updateDownloadsBadges();
+    refreshVisibleVodDownloadedBadges();
+    if (state.view === 'following' && state.followingTab === 'downloads') {
+      renderDownloadsUi();
+    }
+    if (!$('downloadsPopover')?.classList.contains('hidden')) {
+      renderDownloadsPopover();
+    }
+  } catch (_) {}
+}
+
+function updateDownloadsBadges() {
+  const list = state.downloads || [];
+  const activeCount = list.filter((d) => ['downloading', 'queued', 'muxing'].includes(d.status)).length;
+  const topBadge = $('topDownloadsBadge');
+  if (topBadge) {
+    topBadge.textContent = String(activeCount);
+    topBadge.classList.toggle('hidden', activeCount <= 0);
+  }
+  const tabCount = $('ftCountDownloads');
+  if (tabCount) {
+    tabCount.textContent = String(list.length);
+  }
+}
+
+function handleDownloadProgressEvent(ev) {
+  if (!ev || !ev.id) return;
+  state.downloadLiveTelemetry[ev.id] = {
+    speed_bps: Number(ev.speed_bps) || 0,
+    eta_secs: Number(ev.eta_secs) || 0,
+    progress_pct: Number(ev.progress_pct) || 0,
+  };
+  const idx = (state.downloads || []).findIndex((d) => d.id === ev.id);
+  if (idx < 0) {
+    loadDownloads();
+    return;
+  }
+  const prevStatus = state.downloads[idx].status;
+  const prevNeedsRemux = Boolean(state.downloads[idx].needs_mp4_remux);
+  Object.assign(state.downloads[idx], {
+    status: ev.status,
+    segments_done: ev.segments_done,
+    segments_total: ev.segments_total,
+    bytes_downloaded: ev.bytes_downloaded,
+    total_bytes: ev.total_bytes,
+    output_path: ev.output_path || state.downloads[idx].output_path,
+    media_format: ev.media_format || state.downloads[idx].media_format,
+    needs_mp4_remux: typeof ev.needs_mp4_remux === 'boolean'
+      ? ev.needs_mp4_remux
+      : state.downloads[idx].needs_mp4_remux,
+    error_msg: ev.error_msg || '',
+    file_exists: ev.status === 'completed' ? true : state.downloads[idx].file_exists,
+  });
+  const curItem = state.downloads[idx];
+  const statusChanged = prevStatus !== ev.status || prevNeedsRemux !== Boolean(curItem.needs_mp4_remux);
+
+  if (prevStatus === 'muxing' && ev.status === 'completed') {
+    if (!curItem.needs_mp4_remux) {
+      showToast(t('dl_remux_done_toast', { title: curItem.title || 'VOD' }));
+    } else {
+      showToast(t('dl_remux_cancelled_toast'));
+    }
+    refreshVisibleVodDownloadedBadges();
+  } else if (prevStatus !== 'completed' && ev.status === 'completed') {
+    showToast(t('dl_completed_toast', { title: curItem.title || 'VOD' }));
+    refreshVisibleVodDownloadedBadges();
+  } else if (prevStatus !== 'failed' && ev.status === 'failed' && ev.error_msg) {
+    showToast(t('dl_failed_toast', { err: ev.error_msg }));
+  }
+
+  updateDownloadsBadges();
+
+  if (state.view === 'following' && state.followingTab === 'downloads') {
+    if (statusChanged || !patchDownloadCardInPlace($('followingDownloadsList'), curItem)) {
+      renderDownloadsUi();
+    }
+  }
+  const pop = $('downloadsPopover');
+  if (pop && !pop.classList.contains('hidden')) {
+    if (statusChanged || !patchDownloadCardInPlace(pop, curItem)) {
+      renderDownloadsPopover();
+    }
+  }
+}
+
+function getDownloadResumeInfo(d) {
+  if (!d || d.status !== 'completed' || !isFullVodDownload(d)) {
+    return { hasResume: false, pos: 0, dur: Number(d?.duration_secs) || 0, pct: 0 };
+  }
+  const viewed = getViewedVodProgress(d.video_id);
+  const pos = Number(viewed?.position_secs) || 0;
+  const dur = Number(d.duration_secs) || Number(viewed?.duration_secs) || 0;
+  const hasResume = pos > 10 && (!dur || pos < Math.max(dur - 20, dur * 0.96));
+  const pct = hasResume && dur > 0 ? Math.max(2, Math.min(100, (pos / dur) * 100)) : 0;
+  return { hasResume, pos, dur, pct };
+}
+
+function buildDownloadMetaHtml(d) {
+  const pct = getDownloadProgressPct(d);
+  const tel = state.downloadLiveTelemetry[d.id] || {};
+  const isDone = d.status === 'completed';
+  const metaParts = [];
+  if (d.channel_name || d.channel_login) metaParts.push(escapeHtml(d.channel_name || d.channel_login));
+  if (d.quality) metaParts.push(`<span class="dl-chip">${escapeHtml(d.quality)}</span>`);
+  if (d.media_format) metaParts.push(`<span class="dl-chip">.${escapeHtml(d.media_format)}</span>`);
+  if (d.bytes_downloaded > 0) {
+    const sizeStr = d.total_bytes > d.bytes_downloaded && !isDone
+      ? `${formatBytesHuman(d.bytes_downloaded)} / ${formatBytesHuman(d.total_bytes)}`
+      : formatBytesHuman(d.bytes_downloaded);
+    metaParts.push(escapeHtml(sizeStr));
+  }
+  if (d.status === 'downloading') {
+    if (tel.speed_bps > 0) metaParts.push(`${formatBytesHuman(tel.speed_bps)}/s`);
+    if (tel.eta_secs > 0) metaParts.push(`~${fmtDurationSecs(tel.eta_secs)}`);
+    metaParts.push(`${pct.toFixed(0)}%`);
+  } else if (d.segments_total > 0 && !isDone) {
+    metaParts.push(`${d.segments_done}/${d.segments_total}`);
+  } else if (isDone) {
+    const res = getDownloadResumeInfo(d);
+    if (res.hasResume) {
+      metaParts.push(
+        res.dur > 0
+          ? `${fmtDurationSecs(res.pos)} / ${fmtDurationSecs(res.dur)}`
+          : fmtDurationSecs(res.pos)
+      );
+    }
+  }
+  return metaParts.join(' · ');
+}
+
+function patchDownloadCardInPlace(root, d) {
+  if (!root || !d || !d.id) return false;
+  let row = null;
+  try {
+    row = root.querySelector(`[data-dl-row="${CSS.escape(String(d.id))}"]`);
+  } catch (_) {
+    return false;
+  }
+  if (!row) return false;
+  const metaEl = row.querySelector('.dl-meta-row');
+  if (metaEl) metaEl.innerHTML = buildDownloadMetaHtml(d);
+  const fillEl = row.querySelector('.dl-progress-fill');
+  if (fillEl) {
+    const pct = getDownloadProgressPct(d);
+    fillEl.style.width = `${pct.toFixed(1)}%`;
+  }
+  return true;
+}
+
+function getDownloadProgressPct(d) {
+  if (d.status === 'completed') return 100;
+  const tel = state.downloadLiveTelemetry[d.id];
+  if (tel && Number.isFinite(tel.progress_pct) && d.status === 'downloading') {
+    return Math.max(0, Math.min(99.9, tel.progress_pct));
+  }
+  if (d.segments_total > 0) {
+    return Math.max(0, Math.min(99.9, (d.segments_done / d.segments_total) * 100));
+  }
+  if (d.total_bytes > 0) {
+    return Math.max(0, Math.min(99.9, (d.bytes_downloaded / d.total_bytes) * 100));
+  }
+  return 0;
+}
+
+function getDownloadStatusLabel(status) {
+  switch (status) {
+    case 'queued': return t('dl_status_queued');
+    case 'downloading': return t('dl_status_downloading');
+    case 'paused': return t('dl_status_paused');
+    case 'muxing': return t('dl_status_muxing');
+    case 'completed': return t('dl_status_completed');
+    case 'failed': return t('dl_status_failed');
+    case 'cancelled': return t('dl_status_cancelled');
+    default: return status || '';
+  }
+}
+
+function buildDownloadCardHtml(d, compact = false) {
+  const pct = getDownloadProgressPct(d);
+  const isActive = d.status === 'downloading' || d.status === 'queued';
+  const isMuxing = d.status === 'muxing';
+  const isPaused = d.status === 'paused';
+  const isDone = d.status === 'completed';
+  const isFailed = d.status === 'failed' || d.status === 'cancelled';
+  const resumeInfo = getDownloadResumeInfo(d);
+  const statusPillHtml = `<span class="dl-status-pill ${escapeHtml(d.status)}">${escapeHtml(getDownloadStatusLabel(d.status))}</span>`;
+
+  let actionsHtml = '';
+  if (isActive) {
+    actionsHtml = `
+      <button type="button" class="icon-btn small" data-dl-act="pause" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_pause'))}">${Icons.pause(14)}</button>
+      <button type="button" class="icon-btn small danger-hover" data-dl-act="cancel" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('cancel'))}">${Icons.x(14)}</button>`;
+  } else if (isMuxing) {
+    actionsHtml = `
+      <button type="button" class="icon-btn small danger-hover" data-dl-act="cancel" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_cancel_mux'))}">${Icons.x(14)}</button>`;
+  } else if (isPaused || isFailed) {
+    actionsHtml = `
+      <button type="button" class="icon-btn small" data-dl-act="resume" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(isFailed ? t('dl_retry') : t('dl_resume'))}">${Icons.play(14)}</button>
+      <button type="button" class="icon-btn small danger-hover" data-dl-act="delete" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_delete'))}">${Icons.trash(14)}</button>`;
+  } else if (isDone) {
+    const playLbl = resumeInfo.hasResume ? t('dl_resume') : t('dl_play');
+    const playTip = resumeInfo.hasResume
+      ? t('dl_resume_at', { time: fmtDurationSecs(resumeInfo.pos) })
+      : t('dl_play_app');
+    const remuxBtnHtml = d.file_exists !== false && d.needs_mp4_remux
+      ? compact
+        ? `<button type="button" class="icon-btn small" data-dl-act="remux" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_convert_mp4_tip'))}">${Icons.swap(14)}</button>`
+        : `<button type="button" class="btn secondary small" data-dl-act="remux" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_convert_mp4_tip'))}">${Icons.swap(13)}<span>MP4</span></button>`
+      : '';
+    actionsHtml = `
+      ${d.file_exists !== false ? `<button type="button" class="btn primary small" data-dl-act="play" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(playTip)}">${Icons.play(13)}${compact ? '' : `<span>${escapeHtml(playLbl)}</span>`}</button>` : ''}
+      ${remuxBtnHtml}
+      <button type="button" class="icon-btn small" data-dl-act="reveal" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_open_folder'))}">${Icons.folder(14)}</button>
+      <button type="button" class="icon-btn small danger-hover" data-dl-act="delete" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_delete'))}">${Icons.trash(14)}</button>`;
+  }
+
+  return `<div class="dl-card${compact ? ' compact' : ''}" data-dl-row="${escapeHtml(d.id)}">
+    <div class="dl-thumb-wrap">
+      ${d.thumbnail_url ? `<img class="dl-thumb" src="${escapeHtml(d.thumbnail_url)}" loading="lazy" alt="" />` : ''}
+      <span class="dl-kind-pill">${d.kind === 'clip' ? 'CLIP' : 'VOD'}</span>
+      ${resumeInfo.pct > 0 ? `<div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${resumeInfo.pct.toFixed(1)}%"></div></div>` : ''}
+    </div>
+    <div class="dl-main">
+      <div class="dl-title-row">
+        <div class="dl-title" title="${escapeHtml(d.title)}">${escapeHtml(d.title || 'VOD')}</div>
+        ${compact ? statusPillHtml : ''}
+      </div>
+      <div class="dl-meta-row">${buildDownloadMetaHtml(d)}</div>
+      ${d.error_msg && isFailed ? `<div style="font-size:11px;color:#f87171">${escapeHtml(d.error_msg)}</div>` : ''}
+      ${!isDone ? `<div class="dl-progress-track"><div class="dl-progress-fill ${escapeHtml(d.status)}" style="width:${pct.toFixed(1)}%"></div></div>` : ''}
+    </div>
+    <div class="dl-actions">${compact ? '' : statusPillHtml}${actionsHtml}</div>
+  </div>`;
+}
+
+function bindDownloadCardActions(root) {
+  if (!root) return;
+  root.querySelectorAll('[data-dl-act]').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      const act = btn.dataset.dlAct;
+      const id = btn.dataset.dlId;
+      if (!id) return;
+      try {
+        if (act === 'pause') {
+          await invoke('pause_download', { id });
+        } else if (act === 'resume') {
+          await invoke('resume_download', { id });
+        } else if (act === 'cancel') {
+          await invoke('cancel_download', { id });
+        } else if (act === 'reveal') {
+          await invoke('reveal_download_in_explorer', { id });
+        } else if (act === 'remux') {
+          if (!state.ffmpegStatus?.available) {
+            await refreshFfmpegStatus();
+          }
+          if (!state.ffmpegStatus?.available) {
+            if (confirm(t('dl_install_ffmpeg_confirm'))) {
+              $('downloadsPopover')?.classList.add('hidden');
+              state.followingTab = 'downloads';
+              navigate('following');
+              renderFollowingPage();
+              await startFfmpegInstall();
+            }
+            return;
+          }
+          await invoke('remux_download_to_mp4', { id });
+        } else if (act === 'play') {
+          $('downloadsPopover')?.classList.add('hidden');
+          await openDownloadedMedia(id);
+        } else if (act === 'delete') {
+          const item = (state.downloads || []).find((x) => x.id === id);
+          const deleteDisk = item?.status === 'completed' && item?.file_exists !== false
+            ? confirm(t('dl_delete_file_confirm'))
+            : false;
+          await invoke('delete_download', { id, deleteFile: deleteDisk });
+          state.downloads = (state.downloads || []).filter((x) => x.id !== id);
+          updateDownloadsBadges();
+          refreshVisibleVodDownloadedBadges();
+          renderDownloadsUi();
+          if (!$('downloadsPopover')?.classList.contains('hidden')) renderDownloadsPopover();
+        }
+      } catch (err) {
+        showToast(t('error_prefix', { err: String(err) }));
+      }
+    };
+  });
+}
+
+function renderDownloadsPopover() {
+  const pop = $('downloadsPopover');
+  if (!pop) return;
+  const list = (state.downloads || []).slice(0, 6);
+  pop.innerHTML = `
+    <div class="dl-pop-head">
+      <span style="display:flex;align-items:center;gap:7px">${Icons.download(15)}<span>${escapeHtml(t('tab_downloads'))}</span></span>
+      <button type="button" id="btnDlPopSeeAll" class="btn secondary small">${escapeHtml(t('dl_see_all'))}</button>
+    </div>
+    <div class="dl-pop-list">
+      ${list.length
+        ? list.map((d) => buildDownloadCardHtml(d, true)).join('')
+        : `<div style="color:var(--muted);font-size:12.5px;padding:18px 10px;text-align:center">${escapeHtml(t('empty_no_downloads'))}</div>`}
+    </div>`;
+  $('btnDlPopSeeAll')?.addEventListener('click', () => {
+    pop.classList.add('hidden');
+    const tabs = getNormalizedFollowingTabs();
+    const dlTab = tabs.find((x) => x.id === 'downloads');
+    if (dlTab && !dlTab.enabled) {
+      dlTab.enabled = true;
+      state.config.ui.following_tabs = tabs;
+      persistConfig().catch(() => {});
+    }
+    state.followingTab = 'downloads';
+    navigate('following');
+    renderFollowingPage();
+  });
+  bindDownloadCardActions(pop);
+}
+
+function renderDownloadsUi() {
+  const listEl = $('followingDownloadsList');
+  const folderLbl = $('dlFolderPathLbl');
+  if (folderLbl) {
+    const dir = state.config?.ui?.download_dir || state.defaultDownloadDir || '';
+    folderLbl.textContent = dir || 'Videos\\XtraPlus';
+    folderLbl.title = dir;
+  }
+  if (!state.ffmpegStatus) {
+    refreshFfmpegStatus();
+  }
+  renderFfmpegToolbarControl();
+  if (!listEl) return;
+  const list = state.downloads || [];
+  if (!list.length) {
+    listEl.innerHTML = `<div class="empty-state-card">
+      <div class="empty-state-icon">${Icons.download(28)}</div>
+      <div class="empty-state-title">${escapeHtml(t('empty_no_downloads'))}</div>
+      <div class="empty-state-sub">${escapeHtml(t('empty_no_downloads_sub'))}</div>
+    </div>`;
+    return;
+  }
+  listEl.innerHTML = list.map((d) => buildDownloadCardHtml(d, false)).join('');
+  bindDownloadCardActions(listEl);
+}
+
+async function openDownloadedMedia(id) {
+  try {
+    const info = await invoke('get_download_playback_info', { id });
+    if (!info || !info.url) {
+      showToast(t('dl_file_missing'));
+      return;
+    }
+    const realVodId = info.is_full_vod && info.video_id && /^\d+$/.test(String(info.video_id))
+      ? String(info.video_id)
+      : '';
+    const viewed = realVodId ? getViewedVodProgress(realVodId) : null;
+    const durSecs = Number(info.duration_secs) || Number(viewed?.duration_secs) || 0;
+    const rawPos = Number(viewed?.position_secs) || 0;
+    const resumeSecs = rawPos > 10 && (!durSecs || rawPos < Math.max(durSecs - 20, durSecs * 0.96)) ? rawPos : 0;
+    openVod({
+      id: realVodId || info.id,
+      title: info.title || 'VOD',
+      channel_login: info.channel_login || 'local',
+      channel_name: info.channel_name || info.channel_login || 'Local',
+      thumbnail_url: info.thumbnail_url || '',
+      length_seconds: durSecs,
+      duration_secs: durSecs,
+      resume_position_secs: resumeSecs,
+      direct_url: info.url,
+      skip_chat_replay: !realVodId,
+      is_recovered_vod: !realVodId,
+      is_local_download: true,
+      is_local_mp4: info.mode === 'mp4',
+    });
+  } catch (err) {
+    showToast(t('dl_file_missing'));
+  }
+}
+
+async function openDownloadModal(item) {
+  if (!item) return;
+  if (IS_TAB_WINDOW) {
+    getTabParentBridge()?.actionToMain(TAB_ID, {
+      action: 'open_download_modal',
+      item,
+    });
+    return;
+  }
+  const modal = $('vodDownloadModal');
+  const body = $('vodDownloadBody');
+  if (!modal || !body) return;
+
+  const isClip = item.kind === 'clip';
+  const durSecs = Math.max(0, Math.floor(Number(item.duration_secs) || 0));
+  const curSecs = Math.max(0, Math.floor(Number(item.current_secs) || 0));
+  const seq = (state._dlModalSeq = (state._dlModalSeq || 0) + 1);
+
+  modal.classList.remove('hidden');
+  body.innerHTML = `
+    <div class="dl-modal-preview">
+      ${item.thumbnail_url ? `<img class="dl-modal-thumb" src="${escapeHtml(item.thumbnail_url)}" alt="" />` : '<div class="dl-modal-thumb"></div>'}
+      <div class="dl-modal-meta">
+        <div class="dl-modal-title">${escapeHtml(item.title || (isClip ? 'Clip' : 'VOD'))}</div>
+        <div class="dl-modal-sub">${escapeHtml(item.channel_name || item.channel_login || '')}${durSecs > 0 ? ` · ${fmtDurationSecs(durSecs)}` : ''}</div>
+      </div>
+    </div>
+    <div style="padding:18px 0;text-align:center;color:var(--muted);font-size:13px">${escapeHtml(t('dl_loading_qualities'))}</div>`;
+
+  try {
+    const [qualities, defDir] = await Promise.all([
+      isClip
+        ? invoke('fetch_clip_download_qualities', { slug: item.slug || item.video_id })
+        : invoke('fetch_vod_download_qualities', {
+            videoId: String(item.video_id || ''),
+            seekPreviewUrl: item.seek_previews_url || null,
+            directUrl: item.direct_url || null,
+          }),
+      ensureDefaultDownloadDir(),
+    ]);
+    if (state._dlModalSeq !== seq) return;
+    if (!Array.isArray(qualities) || !qualities.length) {
+      body.innerHTML = `<div style="padding:18px 0;color:#f87171;font-size:13px">${escapeHtml(t('dl_no_qualities'))}</div>`;
+      return;
+    }
+
+    let chosenDir = state.config?.ui?.download_dir || defDir || '';
+    body.innerHTML = `
+      <div class="dl-modal-preview">
+        ${item.thumbnail_url ? `<img class="dl-modal-thumb" src="${escapeHtml(item.thumbnail_url)}" alt="" />` : '<div class="dl-modal-thumb"></div>'}
+        <div class="dl-modal-meta">
+          <div class="dl-modal-title">${escapeHtml(item.title || (isClip ? 'Clip' : 'VOD'))}</div>
+          <div class="dl-modal-sub">${escapeHtml(item.channel_name || item.channel_login || '')}${durSecs > 0 ? ` · ${fmtDurationSecs(durSecs)}` : ''}</div>
+        </div>
+      </div>
+      <div class="dl-form-group">
+        <label class="dl-form-label" for="dlQualitySel">${escapeHtml(t('dl_quality_lbl'))}</label>
+        <select id="dlQualitySel" class="pro-select">
+          ${qualities.map((q, idx) => `<option value="${idx}">${escapeHtml(q.label || q.name || q.quality)}</option>`).join('')}
+        </select>
+      </div>
+      ${!isClip ? `<div class="dl-form-group">
+        <div class="dl-form-label">
+          <span>${escapeHtml(t('dl_time_range_lbl'))}</span>
+          ${curSecs > 5 ? `<button type="button" id="btnDlFromHere" class="btn secondary small" style="padding:2px 8px;font-size:11px">${escapeHtml(t('dl_from_current', { time: formatSecsToHms(curSecs) }))}</button>` : ''}
+        </div>
+        <div class="dl-range-row">
+          <input id="dlFromInp" class="dl-time-input" type="text" value="00:00:00" placeholder="00:00:00" />
+          <span style="color:var(--muted);font-size:12px">→</span>
+          <input id="dlToInp" class="dl-time-input" type="text" value="${durSecs > 0 ? formatSecsToHms(durSecs) : ''}" placeholder="${durSecs > 0 ? formatSecsToHms(durSecs) : '00:00:00'}" />
+        </div>
+      </div>` : ''}
+      <div class="dl-form-group">
+        <label class="dl-form-label">${escapeHtml(t('dl_folder_lbl'))}</label>
+        <div class="dl-folder-row">
+          <div id="dlModalDirBox" class="dl-folder-box" title="${escapeHtml(chosenDir)}">${escapeHtml(chosenDir || 'Videos\\XtraPlus')}</div>
+          <button type="button" id="btnDlModalPickDir" class="btn secondary small">${Icons.folder(13)}<span>${escapeHtml(t('dl_change_folder'))}</span></button>
+        </div>
+      </div>
+      <div class="dl-modal-footer">
+        <button type="button" id="btnDlModalCancel" class="btn secondary small">${escapeHtml(t('cancel'))}</button>
+        <button type="button" id="btnDlModalStart" class="btn primary small">${Icons.download(14)}<span>${escapeHtml(t('dl_start_btn'))}</span></button>
+      </div>`;
+
+    $('btnDlFromHere')?.addEventListener('click', () => {
+      if ($('dlFromInp')) $('dlFromInp').value = formatSecsToHms(curSecs);
+    });
+    $('btnDlModalPickDir')?.addEventListener('click', async () => {
+      const picked = await pickDownloadFolder();
+      if (picked) {
+        chosenDir = picked;
+        if ($('dlModalDirBox')) {
+          $('dlModalDirBox').textContent = picked;
+          $('dlModalDirBox').title = picked;
+        }
+      }
+    });
+    $('btnDlModalCancel')?.addEventListener('click', () => modal.classList.add('hidden'));
+    $('btnDlModalStart')?.addEventListener('click', async () => {
+      const qIdx = Number($('dlQualitySel')?.value || 0);
+      const chosenQ = qualities[qIdx] || qualities[0];
+      let fromSecs = 0;
+      let toSecs = 0;
+      if (!isClip) {
+        const parsedFrom = parseHmsToSecs($('dlFromInp')?.value || '00:00:00');
+        const rawTo = ($('dlToInp')?.value || '').trim();
+        const parsedTo = rawTo ? parseHmsToSecs(rawTo) : 0;
+        if (parsedFrom === null || parsedTo === null || (parsedTo > 0 && parsedTo <= parsedFrom)) {
+          showToast(t('dl_invalid_range'));
+          return;
+        }
+        fromSecs = parsedFrom;
+        toSecs = parsedTo;
+      }
+      const btn = $('btnDlModalStart');
+      if (btn) btn.disabled = true;
+      try {
+        const rec = await invoke('start_download', {
+          kind: isClip ? 'clip' : 'vod',
+          videoId: String(item.video_id || item.slug || ''),
+          channelLogin: String(item.channel_login || ''),
+          channelName: String(item.channel_name || item.channel_login || ''),
+          title: String(item.title || (isClip ? 'Clip' : 'VOD')),
+          thumbnailUrl: String(item.thumbnail_url || ''),
+          quality: String(chosenQ.label || chosenQ.name || chosenQ.quality || 'Source'),
+          sourceUrl: String(chosenQ.url),
+          outputDir: chosenDir,
+          fromSecs,
+          toSecs,
+          durationSecs: durSecs,
+          remuxMp4: Boolean(state.config?.ui?.download_remux_mp4),
+        });
+        if (rec && rec.id) {
+          state.downloads = [rec, ...(state.downloads || []).filter((x) => x.id !== rec.id)];
+          state.downloadsLoaded = true;
+          updateDownloadsBadges();
+          if (state.view === 'following' && state.followingTab === 'downloads') renderDownloadsUi();
+        }
+        modal.classList.add('hidden');
+        showToast(t('dl_started_toast', { title: item.title || (isClip ? 'Clip' : 'VOD') }));
+      } catch (err) {
+        if (btn) btn.disabled = false;
+        showToast(t('dl_failed_toast', { err: String(err) }));
+      }
+    });
+  } catch (err) {
+    if (state._dlModalSeq !== seq) return;
+    body.innerHTML = `<div style="padding:18px 0;color:#f87171;font-size:13px">${escapeHtml(t('dl_failed_toast', { err: String(err) }))}</div>`;
   }
 }

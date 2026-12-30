@@ -9,6 +9,7 @@ const {
   screen,
   shell,
   clipboard,
+  dialog,
   Menu,
   Tray,
   net,
@@ -2830,6 +2831,44 @@ ipcMain.handle('xtra:invoke', async (ev, cmd, args = {}) => {
         return null;
       }
       return callRustRpc(cmd, args);
+    case 'pick_download_folder': {
+      const parentWin = BrowserWindow.getFocusedWindow() || mainWindow || null;
+      const defaultPath = typeof args.default_path === 'string' && args.default_path.trim()
+        ? args.default_path.trim()
+        : path.join(os.homedir(), 'Videos', 'XtraPlus');
+      const res = await dialog.showOpenDialog(parentWin, {
+        properties: ['openDirectory', 'createDirectory'],
+        defaultPath: fs.existsSync(defaultPath) ? defaultPath : os.homedir(),
+      });
+      if (res.canceled || !res.filePaths || !res.filePaths.length) return null;
+      return res.filePaths[0];
+    }
+    case 'reveal_download_in_explorer': {
+      const id = String(args.id || '').trim();
+      if (!id) return false;
+      const info = await callRustRpc('get_download_path', { id });
+      const filePath = String(info?.output_path || '').trim();
+      if (!filePath) return false;
+      if (fs.existsSync(filePath)) {
+        shell.showItemInFolder(filePath);
+        return true;
+      }
+      const dir = path.dirname(filePath);
+      if (fs.existsSync(dir)) {
+        await shell.openPath(dir);
+        return true;
+      }
+      return false;
+    }
+    case 'open_download_file': {
+      const id = String(args.id || '').trim();
+      if (!id) return false;
+      const info = await callRustRpc('get_download_path', { id });
+      const filePath = String(info?.output_path || '').trim();
+      if (!filePath || !fs.existsSync(filePath)) return false;
+      await shell.openPath(filePath);
+      return true;
+    }
     default:
       return callRustRpc(cmd, args);
   }

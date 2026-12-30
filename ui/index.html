@@ -40,6 +40,13 @@
           <span id="topUpdateLabel">v0.2.1</span>
         </button>
         <div class="popover-anchor">
+          <button id="btnTopDownloads" class="icon-btn topbar-badge-btn" data-i18n-title="tt_downloads" title="Téléchargements">
+            <span id="topDownloadsIcon"></span>
+            <span id="topDownloadsBadge" class="topbar-count-pill hidden">0</span>
+          </button>
+          <div id="downloadsPopover" class="drops-popover downloads-popover hidden"></div>
+        </div>
+        <div class="popover-anchor">
           <button id="btnTopDrops" class="icon-btn topbar-badge-btn" data-i18n-title="tt_drops" title="Drops & Récompenses">
             <span id="topDropsIcon"></span>
             <span id="topDropsBadge" class="topbar-count-pill hidden">0</span>
@@ -245,15 +252,19 @@
               <h1 class="page-title" data-i18n="following_title">Suivis</h1>
               <p id="followingSubtitle" class="page-subtitle" data-i18n="following_subtitle">Streams en direct et chaînes suivies</p>
             </div>
-            <button id="btnRefreshFollowingPage" class="btn secondary"></button>
+            <div class="toolbar-group">
+              <button id="btnCustomizeFollowing" class="btn secondary"></button>
+              <button id="btnRefreshFollowingPage" class="btn secondary"></button>
+            </div>
           </div>
           <div id="followingTabs" class="search-tabs">
-            <button data-ftab="live" class="search-tab active"><span data-i18n="tab_live">En direct</span> <span id="ftCountLive" class="search-tab-count">0</span></button>
-            <button data-ftab="vods" class="search-tab"><span data-i18n="tab_vods">VOD</span> <span id="ftCountVods" class="search-tab-count hidden">0</span></button>
-            <button data-ftab="clips" class="search-tab"><span data-i18n="tab_clips">Clips</span> <span id="ftCountClips" class="search-tab-count hidden">0</span></button>
-            <button data-ftab="channels" class="search-tab"><span data-i18n="tab_channels">Chaînes</span> <span id="ftCountChannels" class="search-tab-count">0</span></button>
-            <button data-ftab="categories" class="search-tab"><span data-i18n="tab_categories">Catégories</span> <span id="ftCountCategories" class="search-tab-count">0</span></button>
-            <button data-ftab="continue" class="search-tab"><span data-i18n="tab_continue">Reprendre</span> <span id="ftCountContinue" class="search-tab-count">0</span></button>
+            <button data-ftab="live" class="search-tab active"><span class="ftab-ico" data-ftab-ico="live"></span><span data-i18n="tab_live">En direct</span> <span id="ftCountLive" class="search-tab-count">0</span></button>
+            <button data-ftab="vods" class="search-tab"><span class="ftab-ico" data-ftab-ico="vods"></span><span data-i18n="tab_vods">VOD</span> <span id="ftCountVods" class="search-tab-count hidden">0</span></button>
+            <button data-ftab="clips" class="search-tab"><span class="ftab-ico" data-ftab-ico="clips"></span><span data-i18n="tab_clips">Clips</span> <span id="ftCountClips" class="search-tab-count hidden">0</span></button>
+            <button data-ftab="channels" class="search-tab"><span class="ftab-ico" data-ftab-ico="channels"></span><span data-i18n="tab_channels">Chaînes</span> <span id="ftCountChannels" class="search-tab-count">0</span></button>
+            <button data-ftab="categories" class="search-tab"><span class="ftab-ico" data-ftab-ico="categories"></span><span data-i18n="tab_categories">Catégories</span> <span id="ftCountCategories" class="search-tab-count">0</span></button>
+            <button data-ftab="continue" class="search-tab"><span class="ftab-ico" data-ftab-ico="continue"></span><span data-i18n="tab_continue">Reprendre</span> <span id="ftCountContinue" class="search-tab-count">0</span></button>
+            <button data-ftab="downloads" class="search-tab"><span class="ftab-ico" data-ftab-ico="downloads"></span><span data-i18n="tab_downloads">Téléchargements</span> <span id="ftCountDownloads" class="search-tab-count">0</span></button>
           </div>
           <div id="followingLiveWrap">
             <div class="following-toolbar">
@@ -345,6 +356,28 @@
               </select>
             </div>
             <div id="followingContinueGrid" class="vods-grid"></div>
+          </div>
+          <div id="followingDownloadsWrap" class="hidden">
+            <div class="following-toolbar dl-toolbar">
+              <div class="dl-folder-pill">
+                <span id="dlFolderIco"></span>
+                <span id="dlFolderPathLbl" class="dl-folder-path">—</span>
+                <button type="button" id="btnDlPickFolder" class="btn secondary small" data-i18n="dl_change_folder">Dossier…</button>
+              </div>
+              <div class="following-toolbar-right" id="dlFfmpegCtrl">
+                <label class="dl-remux-toggle hidden" id="dlRemuxToggleWrap">
+                  <button type="button" id="swDlRemuxMp4" class="switch"></button>
+                  <span data-i18n="dl_remux_mp4">Auto-MP4 (FFmpeg)</span>
+                </label>
+                <button type="button" id="btnInstallFfmpeg" class="btn secondary small hidden"></button>
+                <div id="dlFfmpegProgressWrap" class="dl-ffmpeg-prog hidden">
+                  <span id="dlFfmpegProgText" class="dl-ffmpeg-prog-text"></span>
+                  <div class="dl-ffmpeg-prog-bar"><div id="dlFfmpegProgFill" class="dl-ffmpeg-prog-fill"></div></div>
+                </div>
+              </div>
+            </div>
+            <div id="dlFfmpegHint" class="dl-ffmpeg-hint" data-i18n="dl_remux_mp4_hint"></div>
+            <div id="followingDownloadsList" class="dl-list"></div>
           </div>
         </section>
 
@@ -582,6 +615,7 @@
                     <div class="channel-action-group">
                       <button id="btnWatchAdblock" class="cag-btn cag-adblock-pill" data-i18n-title="ab_pop_title" title="Ad Blocker & Proxies"></button>
                       <div class="cag-mode-seg">
+                        <button id="btnWatchDownload" class="cag-btn hidden" data-i18n-title="tt_download_vod" title="Télécharger"></button>
                         <button id="btnWatchMulti" class="cag-btn"></button>
                         <button id="btnWatchPipOverlay" class="cag-btn" data-i18n-title="tt_pip_overlay" title="Add floating PiP stream over player (max 2)"></button>
                         <button id="btnWatchPopout" class="cag-btn" data-i18n-title="tt_popout_window" title="Open stream in a separate window"></button>
@@ -1152,6 +1186,40 @@
             <button type="button" id="btnClearStatsMsg" class="btn secondary small stats-msg-clear-btn hidden"></button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Customize Following Tabs Modal -->
+    <div id="followingCustomizeModal" class="modal-backdrop hidden">
+      <div class="modal-card" style="max-width:480px;max-height:84vh">
+        <div class="modal-header ms-picker-head">
+          <div class="ms-picker-head-l">
+            <span id="followingCustHeadIco" class="ms-picker-head-ico"></span>
+            <div class="ms-picker-head-txt">
+              <h3 data-i18n="ftabs_cust_title">Personnaliser les onglets</h3>
+              <div class="ms-picker-sub" data-i18n="ftabs_cust_sub">Réorganisez ou masquez les onglets de la page Suivis.</div>
+            </div>
+          </div>
+          <button id="btnCloseFollowingCustomize" class="icon-btn small" type="button"></button>
+        </div>
+        <div id="followingCustomizeBody" class="modal-body" style="overflow-y:auto"></div>
+      </div>
+    </div>
+
+    <!-- VOD & Clip Download Modal -->
+    <div id="vodDownloadModal" class="modal-backdrop hidden">
+      <div class="modal-card" style="max-width:500px;max-height:88vh">
+        <div class="modal-header ms-picker-head">
+          <div class="ms-picker-head-l">
+            <span id="vodDlHeadIco" class="ms-picker-head-ico"></span>
+            <div class="ms-picker-head-txt">
+              <h3 data-i18n="dl_modal_title">Télécharger la vidéo</h3>
+              <div id="vodDlSub" class="ms-picker-sub" data-i18n="dl_modal_sub">Choisissez la qualité et le dossier de destination.</div>
+            </div>
+          </div>
+          <button id="btnCloseVodDownload" class="icon-btn small" type="button"></button>
+        </div>
+        <div id="vodDownloadBody" class="modal-body" style="overflow-y:auto"></div>
       </div>
     </div>
 

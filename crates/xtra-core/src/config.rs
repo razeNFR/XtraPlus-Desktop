@@ -680,6 +680,18 @@ fn default_home_rows() -> Vec<HomeRowEntry> {
     ]
 }
 
+fn default_following_tabs() -> Vec<HomeRowEntry> {
+    vec![
+        HomeRowEntry { id: "live".into(), enabled: true },
+        HomeRowEntry { id: "vods".into(), enabled: true },
+        HomeRowEntry { id: "clips".into(), enabled: true },
+        HomeRowEntry { id: "channels".into(), enabled: true },
+        HomeRowEntry { id: "categories".into(), enabled: true },
+        HomeRowEntry { id: "continue".into(), enabled: true },
+        HomeRowEntry { id: "downloads".into(), enabled: true },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiConfig {
     pub language: String,
@@ -748,6 +760,15 @@ pub struct UiConfig {
     /// UI font family preset: "inter" (default) | "system" | "jakarta" | "dmsans" | "jetbrains"
     #[serde(default = "default_ui_font")]
     pub ui_font: String,
+    /// Order and visibility of tabs on the Following page (live, vods, clips, channels, categories, continue, downloads)
+    #[serde(default = "default_following_tabs")]
+    pub following_tabs: Vec<HomeRowEntry>,
+    /// Preferred destination directory for downloaded VODs and Clips (empty = default Videos\XtraPlus)
+    #[serde(default)]
+    pub download_dir: String,
+    /// Automatically remux downloaded VODs to standard .mp4 when FFmpeg is available (opt-in, off by default)
+    #[serde(default)]
+    pub download_remux_mp4: bool,
 }
 
 fn default_ui_font() -> String {
@@ -807,6 +828,9 @@ impl Default for UiConfig {
             silent_updates: false,
             auto_update_background: false,
             ui_font: default_ui_font(),
+            following_tabs: default_following_tabs(),
+            download_dir: String::new(),
+            download_remux_mp4: false,
         }
     }
 }

@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{Datelike, Local, Timelike, Utc};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -196,6 +197,33 @@ fn unprotect_stored_token(opt: Option<String>) -> Option<String> {
     }
     // Legacy plaintext token (pre-0.3.8) — transparently readable and auto-migrated on startup
     Some(trimmed.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub id: String,
+    pub kind: String, // "vod" | "clip"
+    pub video_id: String,
+    pub channel_login: String,
+    pub channel_name: String,
+    pub title: String,
+    pub thumbnail_url: String,
+    pub quality: String,
+    pub source_url: String,
+    pub output_path: String,
+    pub from_secs: u64,
+    pub to_secs: u64,
+    pub duration_secs: u64,
+    pub status: String, // "queued" | "downloading" | "paused" | "muxing" | "completed" | "failed" | "cancelled"
+    pub segments_done: u32,
+    pub segments_total: u32,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub error_msg: String,
+    pub media_format: String, // "mp4" | "ts"
+    pub byterange_index_json: String,
+    pub created_at_ms: i64,
+    pub completed_at_ms: i64,
 }
 
 #[derive(Clone)]
@@ -426,6 +454,32 @@ impl Storage {
                 message TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS downloads (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                video_id TEXT NOT NULL DEFAULT '',
+                channel_login TEXT NOT NULL DEFAULT '',
+                channel_name TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                thumbnail_url TEXT NOT NULL DEFAULT '',
+                quality TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
+                output_path TEXT NOT NULL DEFAULT '',
+                from_secs INTEGER NOT NULL DEFAULT 0,
+                to_secs INTEGER NOT NULL DEFAULT 0,
+                duration_secs INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                segments_done INTEGER NOT NULL DEFAULT 0,
+                segments_total INTEGER NOT NULL DEFAULT 0,
+                bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                error_msg TEXT NOT NULL DEFAULT '',
+                media_format TEXT NOT NULL DEFAULT 'mp4',
+                byterange_index_json TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                completed_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS stats_sent_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 channel_login TEXT NOT NULL,
@@ -540,6 +594,163 @@ impl Storage {
         conn.execute(
             "DELETE FROM accounts WHERE user_id = ?1 AND web_token IS NULL AND code_token IS NULL",
             params![user_id],
+        )?;
+        Ok(())
+    }
+
+    // --- Downloads Persistence ---
+    pub fn upsert_download(&self, rec: &DownloadRecord) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO downloads (
+                id, kind, video_id, channel_login, channel_name, title, thumbnail_url,
+                quality, source_url, output_path, from_secs, to_secs, duration_secs,
+                status, segments_done, segments_total, bytes_downloaded, total_bytes,
+                error_msg, media_format, byterange_index_json, created_at_ms, completed_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                output_path = excluded.output_path,
+                segments_done = excluded.segments_done,
+                segments_total = excluded.segments_total,
+                bytes_downloaded = excluded.bytes_downloaded,
+                total_bytes = excluded.total_bytes,
+                error_msg = excluded.error_msg,
+                media_format = excluded.media_format,
+                byterange_index_json = excluded.byterange_index_json,
+                duration_secs = excluded.duration_secs,
+                completed_at_ms = excluded.completed_at_ms",
+            params![
+                rec.id,
+                rec.kind,
+                rec.video_id,
+                rec.channel_login,
+                rec.channel_name,
+                rec.title,
+                rec.thumbnail_url,
+                rec.quality,
+                rec.source_url,
+                rec.output_path,
+                rec.from_secs as i64,
+                rec.to_secs as i64,
+                rec.duration_secs as i64,
+                rec.status,
+                rec.segments_done as i64,
+                rec.segments_total as i64,
+                rec.bytes_downloaded as i64,
+                rec.total_bytes as i64,
+                rec.error_msg,
+                rec.media_format,
+                rec.byterange_index_json,
+                rec.created_at_ms,
+                rec.completed_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, video_id, channel_login, channel_name, title, thumbnail_url,
+                    quality, source_url, output_path, from_secs, to_secs, duration_secs,
+                    status, segments_done, segments_total, bytes_downloaded, total_bytes,
+                    error_msg, media_format, byterange_index_json, created_at_ms, completed_at_ms
+             FROM downloads
+             ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(DownloadRecord {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    video_id: r.get(2)?,
+                    channel_login: r.get(3)?,
+                    channel_name: r.get(4)?,
+                    title: r.get(5)?,
+                    thumbnail_url: r.get(6)?,
+                    quality: r.get(7)?,
+                    source_url: r.get(8)?,
+                    output_path: r.get(9)?,
+                    from_secs: r.get::<_, i64>(10)?.max(0) as u64,
+                    to_secs: r.get::<_, i64>(11)?.max(0) as u64,
+                    duration_secs: r.get::<_, i64>(12)?.max(0) as u64,
+                    status: r.get(13)?,
+                    segments_done: r.get::<_, i64>(14)?.max(0) as u32,
+                    segments_total: r.get::<_, i64>(15)?.max(0) as u32,
+                    bytes_downloaded: r.get::<_, i64>(16)?.max(0) as u64,
+                    total_bytes: r.get::<_, i64>(17)?.max(0) as u64,
+                    error_msg: r.get(18)?,
+                    media_format: r.get(19)?,
+                    byterange_index_json: r.get(20)?,
+                    created_at_ms: r.get(21)?,
+                    completed_at_ms: r.get(22)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>> {
+        let conn = self.conn.lock();
+        let res = conn.query_row(
+            "SELECT id, kind, video_id, channel_login, channel_name, title, thumbnail_url,
+                    quality, source_url, output_path, from_secs, to_secs, duration_secs,
+                    status, segments_done, segments_total, bytes_downloaded, total_bytes,
+                    error_msg, media_format, byterange_index_json, created_at_ms, completed_at_ms
+             FROM downloads WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(DownloadRecord {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    video_id: r.get(2)?,
+                    channel_login: r.get(3)?,
+                    channel_name: r.get(4)?,
+                    title: r.get(5)?,
+                    thumbnail_url: r.get(6)?,
+                    quality: r.get(7)?,
+                    source_url: r.get(8)?,
+                    output_path: r.get(9)?,
+                    from_secs: r.get::<_, i64>(10)?.max(0) as u64,
+                    to_secs: r.get::<_, i64>(11)?.max(0) as u64,
+                    duration_secs: r.get::<_, i64>(12)?.max(0) as u64,
+                    status: r.get(13)?,
+                    segments_done: r.get::<_, i64>(14)?.max(0) as u32,
+                    segments_total: r.get::<_, i64>(15)?.max(0) as u32,
+                    bytes_downloaded: r.get::<_, i64>(16)?.max(0) as u64,
+                    total_bytes: r.get::<_, i64>(17)?.max(0) as u64,
+                    error_msg: r.get(18)?,
+                    media_format: r.get(19)?,
+                    byterange_index_json: r.get(20)?,
+                    created_at_ms: r.get(21)?,
+                    completed_at_ms: r.get(22)?,
+                })
+            },
+        );
+        match res {
+            Ok(rec) => Ok(Some(rec)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn delete_download(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn mark_interrupted_downloads_paused(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE downloads SET status = 'paused' WHERE status IN ('downloading', 'queued', 'muxing')",
+            [],
         )?;
         Ok(())
     }

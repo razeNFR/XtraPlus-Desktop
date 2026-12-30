@@ -189,6 +189,14 @@ pub struct VideoPage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipQualityInfo {
+    pub quality: String,
+    pub label: String,
+    pub fps: u32,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipPage {
     pub clips: Vec<ClipInfo>,
     pub cursor: Option<String>,
@@ -1799,6 +1807,98 @@ impl TwitchClient {
             q.append_pair("token", val);
         }
         Ok(url.to_string())
+    }
+
+    /// Fetch all available signed MP4 qualities for a Twitch clip (used by the VOD/Clip downloader).
+    pub async fn fetch_clip_download_qualities(&self, slug: &str) -> Result<Vec<ClipQualityInfo>> {
+        let query = r#"
+            query ClipAccess($slug: ID!) {
+                clip(slug: $slug) {
+                    playbackAccessToken(params: { platform: "web", playerType: "site" }) {
+                        signature
+                        value
+                    }
+                    assets {
+                        aspectRatio
+                        videoQualities {
+                            quality
+                            frameRate
+                            sourceURL
+                        }
+                    }
+                    videoQualities {
+                        quality
+                        frameRate
+                        sourceURL
+                    }
+                }
+            }
+        "#;
+        let body = json!({ "query": query, "variables": { "slug": slug } });
+        let data = self.gql_post(&body, false, None).await?;
+        let clip = &data["data"]["clip"];
+        let sig = clip["playbackAccessToken"]["signature"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Missing clip signature"))?;
+        let val = clip["playbackAccessToken"]["value"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Missing clip token"))?;
+
+        let arr = clip["assets"]
+            .as_array()
+            .and_then(|assets| {
+                assets
+                    .iter()
+                    .filter(|a| a["videoQualities"].as_array().is_some_and(|vq| !vq.is_empty()))
+                    .max_by(|a, b| {
+                        let ra = a["aspectRatio"].as_f64().unwrap_or(0.0);
+                        let rb = b["aspectRatio"].as_f64().unwrap_or(0.0);
+                        ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .and_then(|best| best["videoQualities"].as_array())
+            })
+            .or_else(|| clip["videoQualities"].as_array())
+            .ok_or_else(|| anyhow!("No clip quality URLs"))?;
+
+        let mut out = Vec::new();
+        for q in arr {
+            let Some(src) = q["sourceURL"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let quality = q["quality"].as_str().unwrap_or("source").to_string();
+            let fps = q["frameRate"].as_f64().unwrap_or(0.0).round() as u32;
+            let label = if quality.chars().all(|c| c.is_ascii_digit()) {
+                if fps >= 45 {
+                    format!("{quality}p{fps}")
+                } else {
+                    format!("{quality}p")
+                }
+            } else {
+                quality.clone()
+            };
+            let mut url = Url::parse(src)?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("sig", sig);
+                pairs.append_pair("token", val);
+            }
+            out.push(ClipQualityInfo {
+                quality,
+                label,
+                fps,
+                url: url.to_string(),
+            });
+        }
+        out.sort_by(|a, b| {
+            let ra = a.quality.parse::<u32>().unwrap_or(0);
+            let rb = b.quality.parse::<u32>().unwrap_or(0);
+            rb.cmp(&ra).then_with(|| b.fps.cmp(&a.fps))
+        });
+        out.dedup_by(|a, b| a.label == b.label);
+        if out.is_empty() {
+            return Err(anyhow!("No playable clip qualities found"));
+        }
+        Ok(out)
     }
 
     /// Fetch Twitch categories/games followed by the active authenticated user (exact XtraPlus Android parity).

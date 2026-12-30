@@ -14,6 +14,7 @@ xtra-storage = { path = "../xtra-storage" }
 xtra-twitch = { path = "../xtra-twitch" }
 xtra-hls-proxy = { path = "../xtra-hls-proxy" }
 xtra-chat = { path = "../xtra-chat" }
+xtra-downloader = { path = "../xtra-downloader" }
 
 axum.workspace = true
 tokio.workspace = true

@@ -14,7 +14,7 @@ use axum::{
     Router,
 };
 use parking_lot::RwLock;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -248,6 +248,17 @@ fn proxy_host_key(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VodDownloadQuality {
+    pub name: String,
+    pub label: String,
+    pub resolution: String,
+    pub fps: f64,
+    pub bitrate: u64,
+    pub codecs: String,
+    pub url: String,
+}
+
 #[derive(Clone)]
 pub struct HlsProxyServer {
     pub port: u16,
@@ -328,6 +339,152 @@ impl HlsProxyServer {
     pub fn preview_live_url(&self, channel_login: &str) -> String {
         let clean = channel_login.trim().to_lowercase();
         format!("http://127.0.0.1:{}/live/{clean}.m3u8?preview=1", self.port)
+    }
+
+    /// Resolves all downloadable HLS variants (Source, 1080p60, 720p60, ..., Audio Only)
+    /// for a regular VOD, Sub-Only VOD (via CloudFront bypass), or recovered/unlisted VOD.
+    pub async fn fetch_vod_download_qualities(
+        &self,
+        video_id: &str,
+        seek_preview_url: Option<&str>,
+        direct_url: Option<&str>,
+    ) -> Result<Vec<VodDownloadQuality>> {
+        let cfg = self.state.config.read().clone();
+        let twitch = self.state.twitch.read().clone();
+
+        // 1) Recovered / direct CloudFront VOD base URL (e.g. `https://d....cloudfront.net/<hash>_login_id_ts`)
+        let (master_url, raw_master) = if let Some(raw_direct) = direct_url.filter(|s| !s.trim().is_empty()) {
+            let trimmed = raw_direct.trim();
+            if trimmed.contains("/recovered-vod/") {
+                let key = trimmed
+                    .split("/recovered-vod/")
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(".m3u8");
+                if let Some(pair) = self.state.recovered_vods.read().get(key).cloned() {
+                    pair
+                } else {
+                    return Err(anyhow!("Recovered VOD session expired — please recover it again"));
+                }
+            } else if trimmed.starts_with("https://") {
+                let base = trimmed.trim_end_matches('/');
+                let fake_seek = format!("{base}/storyboards/0-info.json");
+                build_sub_only_vod_master(&twitch, Some(&fake_seek)).await?
+            } else {
+                return Err(anyhow!("Unsupported direct VOD URL"));
+            }
+        } else {
+            // 2) Official Usher VOD master (web -> android weaver bypass) + Sub-Only CloudFront bypass
+            let official_attempt = match fetch_usher_vod_master_for(
+                &twitch,
+                video_id,
+                "web",
+                cfg.player.include_token_for_streams,
+                &cfg.player.supported_codecs,
+            )
+            .await
+            {
+                Ok((url, text)) if is_weaver_vod_master(&text) => {
+                    match fetch_usher_vod_master_for(
+                        &twitch,
+                        video_id,
+                        "android",
+                        cfg.player.include_token_for_streams,
+                        &cfg.player.supported_codecs,
+                    )
+                    .await
+                    {
+                        Ok((a_url, a_text)) if !is_weaver_vod_master(&a_text) => Ok((a_url, a_text)),
+                        _ => match fetch_usher_vod_master_for(
+                            &twitch,
+                            video_id,
+                            "android",
+                            false,
+                            &cfg.player.supported_codecs,
+                        )
+                        .await
+                        {
+                            Ok((a_url, a_text)) if !is_weaver_vod_master(&a_text) => Ok((a_url, a_text)),
+                            _ => Ok((url, text)),
+                        },
+                    }
+                }
+                other => other,
+            };
+
+            match official_attempt {
+                Ok(pair) => pair,
+                Err(e) if cfg.player.sub_only_vod_bypass => {
+                    let resolved_seek = match seek_preview_url.filter(|s| !s.trim().is_empty()) {
+                        Some(s) => Some(s.to_string()),
+                        None => twitch.fetch_video_seek_preview(video_id).await.ok().flatten(),
+                    };
+                    build_sub_only_vod_master(&twitch, resolved_seek.as_deref())
+                        .await
+                        .map_err(|be| anyhow!("VOD restricted ({e}); CloudFront bypass failed: {be}"))?
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        let (_filtered, mut variants) = filter_master_portrait_and_variants(&master_url, &raw_master);
+        // Also extract audio_only rendition if present in master playlist
+        if let Some((_audio_m3u8, audio_vars)) = extract_audio_only_master(&master_url, &raw_master) {
+            for av in audio_vars {
+                if !variants.iter().any(|v| v.url == av.url) {
+                    variants.push(av);
+                }
+            }
+        }
+        variants.sort_by(|a, b| {
+            b.height
+                .cmp(&a.height)
+                .then_with(|| b.bandwidth.cmp(&a.bandwidth))
+        });
+
+        let mut out = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        for (idx, v) in variants.into_iter().enumerate() {
+            if v.url.is_empty() || !seen_urls.insert(v.url.clone()) {
+                continue;
+            }
+            let is_audio = v.height == 0;
+            let codec_tag = match v.video_codec_family() {
+                "hevc" => " HEVC",
+                "av01" => " AV1",
+                _ => "",
+            };
+            let base_lbl = if is_audio {
+                "Audio Only".to_string()
+            } else {
+                v.label()
+            };
+            let label = if idx == 0 && !is_audio {
+                format!("{base_lbl}{codec_tag} (Source)")
+            } else {
+                format!("{base_lbl}{codec_tag}")
+            };
+            out.push(VodDownloadQuality {
+                name: if is_audio { "audio_only".into() } else { base_lbl },
+                label,
+                resolution: if v.width > 0 && v.height > 0 {
+                    format!("{}x{}", v.width, v.height)
+                } else {
+                    String::new()
+                },
+                fps: v.frame_rate,
+                bitrate: v.bandwidth,
+                codecs: v.codecs,
+                url: v.url,
+            });
+        }
+        if out.is_empty() {
+            return Err(anyhow!("No downloadable VOD qualities found"));
+        }
+        Ok(out)
     }
 
     pub fn swap_backup_url(&self, channel_login: &str) -> String {
