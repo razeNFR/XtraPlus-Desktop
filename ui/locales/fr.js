@@ -1276,4 +1276,12 @@ export default {
   dl_resume_at: "Reprendre à {time}",
   set_center_player: "Centrer le lecteur verticalement",
   set_center_player_desc: "Affiche le lecteur vidéo centré sur toute la hauteur de l'écran dès l'ouverture d'un stream (faites défiler vers le bas pour voir les infos de la chaîne, les VOD et les clips).",
+  dash_row_hero: "À la une",
+  dash_hero_eyebrow: "À la une · Suivi en direct",
+  dash_hero_eyebrow_top: "À la une · En direct",
+  dash_sum_live: "{n} suivis en direct",
+  dash_sum_resume: "{n} VOD à reprendre",
+  dash_sum_ads: "{n} pubs bloquées",
+  chat_new_messages: "Nouveaux messages",
+  dl_est_size: "Taille estimée",
 };

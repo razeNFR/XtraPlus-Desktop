@@ -1674,4 +1674,12 @@ export default {
   dl_resume_at: "Retomar en {time}",
   set_center_player: "Centrar o reprodutor verticalmente",
   set_center_player_desc: "Centra o reprodutor de vídeo en toda a altura da pantalla ao abrir unha transmisión (despraza cara abaixo para ver a información da canle, VODs e clips).",
+  dash_row_hero: "Destacado",
+  dash_hero_eyebrow: "Destacado · Seguido en directo",
+  dash_hero_eyebrow_top: "Destacado · En directo",
+  dash_sum_live: "{n} seguidos en directo",
+  dash_sum_resume: "{n} VODs por retomar",
+  dash_sum_ads: "{n} anuncios bloqueados",
+  chat_new_messages: "Novas mensaxes",
+  dl_est_size: "Tamaño estimado",
 };

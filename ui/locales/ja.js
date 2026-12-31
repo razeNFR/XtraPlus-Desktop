@@ -1649,4 +1649,12 @@ export default {
   dl_resume_at: "{time} から再開",
   set_center_player: "プレーヤーを縦方向の中央に表示",
   set_center_player_desc: "配信を開いたときにプレーヤーを画面の高さ全体の中央に配置します（下にスクロールするとチャンネル情報・VOD・クリップを表示できます）。",
+  dash_row_hero: "ピックアップ",
+  dash_hero_eyebrow: "ピックアップ · フォロー中のライブ",
+  dash_hero_eyebrow_top: "ピックアップ · ライブ中",
+  dash_sum_live: "フォロー中 {n} 件がライブ",
+  dash_sum_resume: "続きを見る VOD {n} 件",
+  dash_sum_ads: "広告ブロック {n} 件",
+  chat_new_messages: "新着メッセージ",
+  dl_est_size: "推定サイズ",
 };

@@ -1649,4 +1649,12 @@ export default {
   dl_resume_at: "从 {time} 继续播放",
   set_center_player: "垂直居中显示播放器",
   set_center_player_desc: "打开直播时将视频播放器在窗口全高内垂直居中显示（向下滚动可查看频道信息、回放和剪辑）。",
+  dash_row_hero: "精选推荐",
+  dash_hero_eyebrow: "精选推荐 · 正在直播的关注频道",
+  dash_hero_eyebrow_top: "精选推荐 · 正在直播",
+  dash_sum_live: "{n} 个关注正在直播",
+  dash_sum_resume: "{n} 个待继续回放",
+  dash_sum_ads: "已拦截 {n} 次广告",
+  chat_new_messages: "新消息",
+  dl_est_size: "预计大小",
 };

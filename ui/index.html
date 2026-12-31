@@ -130,10 +130,11 @@
         </div>
         <!-- CUSTOMIZABLE XTRAPLUS HOME DASHBOARD VIEW -->
         <section id="view-dashboard" class="view-section active">
-          <div class="page-header">
+          <div class="page-header dash-page-header">
             <div>
               <h1 class="page-title" data-i18n="nav_home">Accueil</h1>
-              <p class="page-subtitle" data-i18n="dash_subtitle">Votre tableau de bord Twitch personnalisable</p>
+              <p id="dashSubtitle" class="page-subtitle" data-i18n="dash_subtitle">Votre tableau de bord Twitch personnalisable</p>
+              <div id="dashSummaryStrip" class="dash-home-summary hidden"></div>
             </div>
             <div class="toolbar-group">
               <button id="btnCustomizeHome" class="btn secondary"></button>
@@ -196,17 +197,23 @@
             </div>
             <button id="btnRefreshGames" class="btn secondary"></button>
           </div>
-          <div id="browseCatHeader" class="page-header hidden">
+          <div id="browseCatHeader" class="browse-cat-header hidden">
+            <div class="browse-cat-banner-layer" aria-hidden="true">
+              <img id="browseCatBannerImg" class="browse-cat-banner-img hidden" alt="" decoding="async" />
+              <div class="browse-cat-banner-scrim"></div>
+            </div>
             <div class="browse-breadcrumb-wrap">
-              <button id="btnBrowseBack" class="btn secondary small"></button>
-              <img id="browseCatArt" class="browse-cat-art hidden" alt="" />
-              <div>
-                <h1 id="browseCatTitle" class="page-title">—</h1>
+              <img id="browseCatArt" class="browse-cat-art hidden" alt="" decoding="async" />
+              <div class="browse-cat-hdr-meta">
+                <button id="btnBrowseBack" type="button" class="browse-back-pill"></button>
+                <div class="browse-cat-title-row">
+                  <h1 id="browseCatTitle" class="page-title">—</h1>
+                  <button id="btnFollowBrowseCat" type="button" class="ch-icon-btn hidden" title="Suivre cette catégorie"></button>
+                </div>
                 <p id="browseCatSubtitle" class="page-subtitle" data-i18n="browse_cat_sub">Parcourir › Catégorie</p>
               </div>
-              <button id="btnFollowBrowseCat" type="button" class="ch-icon-btn hidden" title="Suivre cette catégorie"></button>
             </div>
-            <div class="toolbar-group">
+            <div class="toolbar-group browse-cat-hdr-right">
               <div class="filter-select-wrap">
                 <label class="filter-label" for="browseSortSelect" data-i18n="sort_label">Trier</label>
                 <select id="browseSortSelect" class="pro-select">

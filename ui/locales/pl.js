@@ -1659,4 +1659,12 @@ export default {
   dl_resume_at: "Wznów od {time}",
   set_center_player: "Wyśrodkuj odtwarzacz w pionie",
   set_center_player_desc: "Wyśrodkowuje odtwarzacz na całej wysokości okna po otwarciu transmisji (przewiń w dół, aby zobaczyć informacje o kanale, VOD i klipy).",
+  dash_row_hero: "Polecane",
+  dash_hero_eyebrow: "Polecane · Obserwowany na żywo",
+  dash_hero_eyebrow_top: "Polecane · Na żywo",
+  dash_sum_live: "{n} obserwowanych na żywo",
+  dash_sum_resume: "{n} VOD do wznowienia",
+  dash_sum_ads: "{n} zablokowanych reklam",
+  chat_new_messages: "Nowe wiadomości",
+  dl_est_size: "Szacowany rozmiar",
 };

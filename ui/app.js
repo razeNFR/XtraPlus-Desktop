@@ -706,12 +706,41 @@ function getActiveAccount() {
 }
 
 let toastTimer = null;
-function showToast(msg) {
+function detectToastKind(msg) {
+  const s = String(msg || '').toLowerCase();
+  if (
+    /\b(erreur|error|échec|echec|failed|fail|impossible|introuvable|injoignable|cannot|can't|not found|denied|refus|invalid|invalide|maximum|max |limit|limite|bloqu|expired|expir|timeout|timed out)\b/i.test(s)
+  ) {
+    return 'error';
+  }
+  if (
+    /[★✓✔]|\b(ajouté|ajoutee|activé|activee|enregistré|enregistree|copié|copiee|téléchargé|telecharge|réclamé|reclame|récupéré|recupere|restauré|restaure|créé|cree|terminé|termine|installé|installe|exporté|exporte|réussi|reussi|suivi activé|saved|copied|added|claimed|restored|created|installed|exported|downloaded|finished|done|success|enabled|followed|sent)\b/i.test(s)
+  ) {
+    return 'success';
+  }
+  return 'info';
+}
+
+function showToast(msg, kind = 'auto') {
   const el = $('toast');
-  el.textContent = msg;
+  if (!el) return;
+  const resolved = kind === 'auto' ? detectToastKind(msg) : kind;
+  const ico =
+    resolved === 'success'
+      ? Icons.check(12)
+      : resolved === 'error'
+        ? Icons.alertCircle(13)
+        : Icons.info(13);
+  el.className = `toast toast-${resolved}`;
+  el.innerHTML = `<span class="toast-ico">${ico}</span><span class="toast-txt">${escapeHtml(String(msg || ''))}</span>`;
   el.classList.remove('hidden');
+  void el.offsetWidth;
+  el.classList.add('is-visible');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+  toastTimer = setTimeout(() => {
+    el.classList.remove('is-visible');
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 160);
+  }, 3200);
 }
 
 function renderSkeletonCardsHtml(count = 8) {
@@ -1127,7 +1156,16 @@ async function init() {
           if (state.tabVisualHidden === hidden) return;
           state.tabVisualHidden = hidden;
           document.documentElement.classList.toggle('is-tab-bg-hidden', hidden);
-          if (!hidden) {
+          if (hidden) {
+            const lastMsg = state.chatRecentMsgs?.length ? state.chatRecentMsgs[state.chatRecentMsgs.length - 1] : null;
+            state.chatUnreadMarkerId = lastMsg?.id || '';
+          } else {
+            const lastNow = state.chatRecentMsgs?.length ? state.chatRecentMsgs[state.chatRecentMsgs.length - 1] : null;
+            if (state._chatDirtyWhileHidden && state.chatUnreadMarkerId && lastNow?.id && lastNow.id !== state.chatUnreadMarkerId) {
+              state.chatShowUnreadAfterId = state.chatUnreadMarkerId;
+            } else {
+              state.chatShowUnreadAfterId = '';
+            }
             flushHiddenChatRerenderIfNeeded();
             tickChatSlowBar();
             tickAdblockProgressBar();
@@ -1376,7 +1414,7 @@ function mountStaticIcons() {
     $('btnWatchRecoverVod').title = t('recover_vod_tip');
   }
   $('btnRefreshGames').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
-  $('btnBrowseBack').innerHTML = `${Icons.arrowLeft(14)}<span>${t('tab_categories')}</span>`;
+  $('btnBrowseBack').innerHTML = `${Icons.arrowLeft(12)}<span>${escapeHtml(t('nav_browse'))} / ${escapeHtml(t('tab_categories'))}</span>`;
   $('btnRefreshCatStreams').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   $('btnRefreshFollowingPage').innerHTML = `${Icons.refresh(14)}<span>${t('refresh')}</span>`;
   applyFollowingTabsLayout();
@@ -2461,6 +2499,7 @@ function stopCardHoverPreview() {
     } catch (_) {}
     state.cardHoverEl = null;
   }
+  if (state.view === 'dashboard') scheduleDashHeroPreviewSync(260);
 }
 
 function pickLowestVideoLevel(levels) {
@@ -2631,6 +2670,7 @@ function attachCardHoverPreview(card, spec) {
   const startHlsCardPreview = async () => {
     if (!card.matches(':hover') || !window.Hls || !window.Hls.isSupported()) return;
     if (performance.now() - (state._lastScrollAt || 0) < 300) return;
+    stopDashHeroPreview(true);
     const thumbWrap = card.querySelector('.thumb-wrap');
     if (!thumbWrap) return;
     const t0 = performance.now();
@@ -2802,6 +2842,9 @@ function navigate(view) {
 
   if (state.view === 'channel' && view !== 'channel') {
     stopChannelProfilePreview();
+  }
+  if (view !== 'dashboard') {
+    stopDashHeroPreview(false);
   }
   if (view !== 'watch') {
     state.lastNonWatchView = view;
@@ -3241,7 +3284,7 @@ function syncTabMiniPlayerUi() {
   if ($('miniPlayerSub')) {
     const gameOrVod = s?.game_name || tab.game_name || (isVod ? 'VOD' : '');
     if (snap?.isOffline) {
-      $('miniPlayerSub').textContent = t('offline_badge');
+      $('miniPlayerSub').textContent = t('offline');
     } else if (snap?.audioOnly) {
       $('miniPlayerSub').textContent = gameOrVod ? `${t('ps_audio_only')} · ${gameOrVod}` : t('ps_audio_only');
     } else {
@@ -3588,13 +3631,23 @@ async function openBrowseCategory(gameName, boxArtUrl = '', gameId = '') {
   $('browseCatHeader').classList.remove('hidden');
   $('browseCatGrid').classList.remove('hidden');
   $('browseCatTitle').textContent = gameName;
-  $('browseCatSubtitle').textContent = `${t('nav_browse')} › ${gameName}`;
+  const knownViewers = Number(knownGame?.viewers_count || 0);
+  $('browseCatSubtitle').textContent = knownViewers > 0
+    ? `${t('unit_viewers', { n: fmtCompact(knownViewers) })} · ${t('nav_browse')} › ${gameName}`
+    : `${t('nav_browse')} › ${gameName}`;
   const artEl = $('browseCatArt');
-  if (art) {
+  const bannerEl = $('browseCatBannerImg');
+  if (art && /^https:\/\//i.test(art)) {
     artEl.src = art;
     artEl.classList.remove('hidden');
+    if (bannerEl) {
+      bannerEl.src = art;
+      bannerEl.classList.remove('hidden');
+      bannerEl.onerror = () => bannerEl.classList.add('hidden');
+    }
   } else {
     artEl.classList.add('hidden');
+    if (bannerEl) bannerEl.classList.add('hidden');
   }
   updateBrowseCategoryFollowButton();
   if (!state.followedGamesLoaded) {
@@ -3848,14 +3901,19 @@ function buildGameCardEl(g, opts = {}) {
   const locBadge = opts?.showLocalBadge
     ? `<span class="local-follow-pill game-card-local-pill" title="${escapeHtml(t('local_follow_badge_tip'))}">${escapeHtml(t('local_follow_badge'))}</span>`
     : '';
+  const viewersBadge = Number(g.viewers_count) > 0
+    ? `<span class="game-viewers-pill">${Icons.user(11)}${escapeHtml(fmtCompact(g.viewers_count))}</span>`
+    : '';
   card.innerHTML = `
-    <button type="button" class="card-follow-cat-btn ${followed ? 'followed' : ''}" title="${escapeHtml(followed ? t('tt_unfollow_category') : t('tt_follow_category'))}">${Icons.heart(13, followed)}</button>
-    <button type="button" class="card-hide-cat-btn" data-hide-cat="${escapeHtml(g.name)}" title="${escapeHtml(t('tt_hide_category', { cat: g.name }))}">${Icons.eyeOff(13)}</button>
-    <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" alt="" />
-    ${locBadge}
+    <div class="game-art-wrap">
+      <button type="button" class="card-follow-cat-btn ${followed ? 'followed' : ''}" title="${escapeHtml(followed ? t('tt_unfollow_category') : t('tt_follow_category'))}">${Icons.heart(13, followed)}</button>
+      <button type="button" class="card-hide-cat-btn" data-hide-cat="${escapeHtml(g.name)}" title="${escapeHtml(t('tt_hide_category', { cat: g.name }))}">${Icons.eyeOff(13)}</button>
+      <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" decoding="async" alt="" />
+      ${viewersBadge}
+      ${locBadge}
+    </div>
     <div class="game-info">
-      <div class="game-name">${escapeHtml(g.name)}</div>
-      <div class="game-viewers">${escapeHtml(t('unit_viewers', { n: fmtCompact(g.viewers_count) }))}</div>
+      <div class="game-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</div>
     </div>`;
   card.querySelector('.card-follow-cat-btn').onclick = (e) => {
     e.stopPropagation();
@@ -4303,6 +4361,7 @@ function hideSidebarHoverPreview() {
     el.classList.add('hidden');
     el.innerHTML = '';
   }
+  if (state.view === 'dashboard') scheduleDashHeroPreviewSync(260);
 }
 
 function bindSidebarHoverPreview(btn, stream) {
@@ -4417,6 +4476,7 @@ function bindSidebarHoverPreview(btn, stream) {
       try {
         const url = await invoke('resolve_preview_url', { channel: s.channel_login });
         if (!url || !btn.matches(':hover') || box.classList.contains('hidden')) return;
+        stopDashHeroPreview(true);
         if (state.sidebarHoverHls) {
           try { state.sidebarHoverHls.destroy(); } catch (_) {}
           state.sidebarHoverHls = null;
@@ -4498,12 +4558,23 @@ function renderSidebarFollows() {
   });
 
   const orderedRows = [];
+  const openTabLogins = new Set(
+    (state.streamTabs || [])
+      .filter((tb) => !tb.is_vod && tb.channel_login)
+      .map((tb) => String(tb.channel_login).toLowerCase())
+  );
+  if (state.msActive) {
+    for (const tile of state.msTiles || []) {
+      if (tile?.login) openTabLogins.add(String(tile.login).toLowerCase());
+    }
+  }
   for (const item of shown) {
     if (item.kind === 'live') {
       const s = item.s;
       const low = (s.channel_login || '').toLowerCase();
       const key = `live:${low}`;
       const fav = isFavoriteChannel(s.channel_login);
+      const isOpenTab = openTabLogins.has(low);
       const showNativeTip = state.config?.ui?.sidebar_hover_preview === false;
       const co = s.channel_id ? state.coStreamMap?.[String(s.channel_id)] : null;
       const coPartners = co?.partners || [];
@@ -4524,11 +4595,13 @@ function renderSidebarFollows() {
       const viewersTxt = fmtCompact(s.viewer_count || 0);
       const isLoc = Boolean(getActiveAccount() && isLocalOnlyFollowed(low));
       const locTag = isLoc ? `<span class="local-follow-pill" title="${escapeHtml(t('local_follow_badge_tip'))}">${escapeHtml(t('local_follow_badge'))}</span>` : '';
-      const metaSig = `${s.channel_name}|${fav ? 1 : 0}|${isLoc ? 1 : 0}|${coCount}|${hasPop ? 1 : 0}|${miniAv}|${extraHtml}`;
+      const tabPip = isOpenTab ? `<span class="sb-open-tab-pip" title="${escapeHtml(t('nav_watch'))}">${Icons.play(9)}</span>` : '';
+      const metaSig = `${s.channel_name}|${fav ? 1 : 0}|${isLoc ? 1 : 0}|${isOpenTab ? 1 : 0}|${coCount}|${hasPop ? 1 : 0}|${miniAv}|${extraHtml}`;
 
       let btn = existingByKey.get(key);
       if (btn) {
         btn._sbItem = item;
+        btn.classList.toggle('is-open-tab', isOpenTab);
         if (showNativeTip) btn.title = s.title || '';
         else btn.removeAttribute('title');
         const gEl = btn.querySelector('.follow-game');
@@ -4552,7 +4625,7 @@ function renderSidebarFollows() {
           }
           const nameEl = btn.querySelector('.follow-name');
           if (nameEl) {
-            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${locTag}${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}`;
+            nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${tabPip}${locTag}${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}`;
           }
           const infoEl = btn.querySelector('.follow-info');
           if (infoEl) {
@@ -4563,18 +4636,18 @@ function renderSidebarFollows() {
         bindSidebarHoverPreview(btn, s);
       } else {
         btn = document.createElement('button');
-        btn.className = 'follow-row';
+        btn.className = `follow-row${isOpenTab ? ' is-open-tab' : ''}`;
         btn.dataset.fkind = 'live';
         btn.dataset.sbKey = key;
         btn.dataset.sbSig = metaSig;
         if (showNativeTip) btn.title = s.title || '';
         btn.innerHTML = `
           <div class="sb-avatar-wrap">
-            <img class="follow-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" alt="" />
+            <img class="follow-avatar" src="${escapeHtml(s.avatar_url)}" loading="lazy" decoding="async" alt="" />
             ${miniAv ? `<img class="sb-collab-mini" src="${escapeHtml(miniAv)}" loading="lazy" alt="" />` : ''}
           </div>
           <div class="follow-info">
-            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${locTag}${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
+            <div class="follow-name">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(s.channel_name)}</span>${tabPip}${locTag}${coCount > 0 ? `<span class="sb-collab-plus">+${coCount}</span>` : ''}${hasPop ? `<span class="sb-popout-badge" title="${escapeHtml(t('popout_in_window_badge'))}">${Icons.externalLink(11)}</span>` : ''}</div>
             <div class="follow-game">${escapeHtml(s.game_name)}</div>
             ${extraHtml}
           </div>
@@ -5986,23 +6059,45 @@ function renderFollowingPage() {
   grid.querySelectorAll(':scope > .channel-tile-card[data-login]').forEach((card) => {
     existingTiles.set(card.dataset.login, card);
   });
+  const openTabLogins = new Set();
+  for (const tb of state.streamTabs || []) {
+    if (tb.channel_login) openTabLogins.add(String(tb.channel_login).toLowerCase());
+    if (tb.ms_active && Array.isArray(tb.ms_tiles)) {
+      for (const mt of tb.ms_tiles) {
+        if (mt?.login) openTabLogins.add(String(mt.login).toLowerCase());
+      }
+    }
+  }
+  if (state.msActive && Array.isArray(state.msTiles)) {
+    for (const mt of state.msTiles) {
+      if (mt?.login) openTabLogins.add(String(mt.login).toLowerCase());
+    }
+  }
+
   const orderedTiles = [];
   for (const ch of shownChannels) {
     const low = (ch.login || '').toLowerCase();
     const fav = isFavoriteChannel(ch.login);
     const isLoc = Boolean(getActiveAccount() && isLocalOnlyFollowed(low));
+    const isOpenTab = openTabLogins.has(low);
     const locBadge = isLoc ? `<span class="local-follow-pill" title="${escapeHtml(t('local_follow_badge_tip'))}">${escapeHtml(t('local_follow_badge'))}</span>` : '';
+    const tabPip = isOpenTab ? `<span class="sb-open-tab-pip" title="${escapeHtml(t('nav_watch'))}">${Icons.play(9)}</span>` : '';
     const sub = ch.is_live
-      ? `${ch.game_name || t('live_now')}${ch.viewer_count ? ` · ${fmtCompact(ch.viewer_count)}` : ''}`
+      ? (ch.game_name || t('live_now'))
       : ch.watch_ms > 60_000
         ? `${t('offline')} · ${fmtDurationMs(ch.watch_ms)}`
         : t('offline');
-    const nameSig = `${fav ? 1 : 0}|${isLoc ? 1 : 0}|${ch.display_name}`;
+    const viewersPillHtml = ch.is_live && Number(ch.viewer_count) > 0
+      ? `<span class="channel-tile-viewers">${Icons.user(10)}${escapeHtml(fmtCompact(ch.viewer_count))}</span>`
+      : '';
+    const nameSig = `${fav ? 1 : 0}|${isLoc ? 1 : 0}|${isOpenTab ? 1 : 0}|${ch.display_name}`;
+    const rightSig = `${ch.is_live ? 1 : 0}|${ch.viewer_count || 0}`;
     let card = existingTiles.get(low);
     if (card) {
       card._chData = ch;
       card.classList.toggle('is-live', Boolean(ch.is_live));
       card.classList.toggle('is-offline', !ch.is_live);
+      card.classList.toggle('is-open-tab', isOpenTab);
       const avWrap = card.querySelector('.channel-tile-av-wrap');
       if (avWrap) {
         const tag = avWrap.querySelector('.channel-tile-live-tag');
@@ -6015,17 +6110,22 @@ function renderFollowingPage() {
       const nameEl = card.querySelector('.channel-tile-name');
       if (nameEl && nameEl.dataset.nSig !== nameSig) {
         nameEl.dataset.nSig = nameSig;
-        nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>${locBadge}`;
+        nameEl.innerHTML = `${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>${tabPip}${locBadge}`;
       }
       const subEl = card.querySelector('.channel-tile-sub');
       if (subEl && subEl.textContent !== sub) subEl.textContent = sub;
+      const rightEl = card.querySelector('.channel-tile-right');
+      if (rightEl && rightEl.dataset.rSig !== rightSig) {
+        rightEl.dataset.rSig = rightSig;
+        rightEl.innerHTML = viewersPillHtml;
+      }
     } else {
       const av = ch.avatar_url
-        ? `<img class="channel-tile-av" src="${escapeHtml(ch.avatar_url)}" loading="lazy" alt="" />`
+        ? `<img class="channel-tile-av" src="${escapeHtml(ch.avatar_url)}" loading="lazy" decoding="async" alt="" />`
         : `<div class="channel-tile-av" style="display:flex;align-items:center;justify-content:center;font-weight:700;color:var(--muted)">${escapeHtml((ch.display_name || '?')[0].toUpperCase())}</div>`;
       card = document.createElement('button');
       card.type = 'button';
-      card.className = `channel-tile-card ${ch.is_live ? 'is-live' : 'is-offline'}`;
+      card.className = `channel-tile-card ${ch.is_live ? 'is-live' : 'is-offline'}${isOpenTab ? ' is-open-tab' : ''}`;
       card.dataset.login = low;
       card.innerHTML = `
         <div class="channel-tile-av-wrap">
@@ -6033,9 +6133,10 @@ function renderFollowingPage() {
           ${ch.is_live ? '<span class="channel-tile-live-tag">LIVE</span>' : ''}
         </div>
         <div class="channel-tile-info">
-          <div class="channel-tile-name" data-n-sig="${escapeHtml(nameSig)}" style="display:flex;align-items:center;gap:4px">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>${locBadge}</div>
+          <div class="channel-tile-name" data-n-sig="${escapeHtml(nameSig)}" style="display:flex;align-items:center;gap:4px">${fav ? `<span class="follow-fav-star">${Icons.starFilled(12)}</span>` : ''}<span class="follow-name-txt">${escapeHtml(ch.display_name)}</span>${tabPip}${locBadge}</div>
           <div class="channel-tile-sub">${escapeHtml(sub)}</div>
-        </div>`;
+        </div>
+        <div class="channel-tile-right" data-r-sig="${escapeHtml(rightSig)}">${viewersPillHtml}</div>`;
       card._chData = ch;
       card.onclick = () => openChannelProfile(card._chData);
     }
@@ -6074,7 +6175,8 @@ async function openChannelProfile(ch) {
     following: isKnownFollowed(login),
     following_local: isLocalOnlyFollowed(login),
     notifying: Boolean(liveMatch?.notifications_enabled),
-    followers_count: null,
+    followers_count: state.channelAboutCache?.[login]?.followers_count ?? null,
+    banner_url: state.channelAboutCache?.[login]?.banner_url || '',
   };
   state.channelProfileTab = 'ABOUT';
   navigate('channel');
@@ -6155,8 +6257,14 @@ function renderChannelProfileHeader() {
   const av = cp.avatar_url
     ? `<img class="ch-prof-av ${live ? 'is-live' : ''}" src="${escapeHtml(cp.avatar_url)}" alt="" />`
     : `<div class="ch-prof-av" style="display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:800;color:var(--muted)">${escapeHtml((cp.display_name || '?')[0].toUpperCase())}</div>`;
+  const hasBanner = Boolean(cp.banner_url && /^https:\/\//i.test(cp.banner_url));
 
   el.innerHTML = `
+    <div class="ch-prof-banner-layer">
+      <div class="ch-prof-banner-fallback"></div>
+      ${hasBanner ? `<img class="ch-prof-banner-img" src="${escapeHtml(cp.banner_url)}" loading="lazy" decoding="async" alt="" />` : ''}
+      <div class="ch-prof-banner-scrim"></div>
+    </div>
     <div class="ch-prof-left">
       <div class="ch-prof-av-wrap">
         ${av}
@@ -6194,6 +6302,11 @@ function renderChannelProfileHeader() {
             <button id="btnChProfOfflineChat" class="btn secondary small">${Icons.chat(14)}<span>${escapeHtml(t('ch_offline_chat'))}</span></button>
           </div>`
     }`;
+
+  const bannerImg = el.querySelector('.ch-prof-banner-img');
+  if (bannerImg) {
+    bannerImg.onerror = () => bannerImg.remove();
+  }
 
   if (live) {
     const pv = $('chProfPreviewVideo');
@@ -6304,6 +6417,7 @@ async function loadChannelProfileTab() {
     const info = await renderChannelAboutInto(aboutEl, cp.login);
     if (info && state.channelProfile?.login === cp.login) {
       state.channelProfile.followers_count = info.followers_count;
+      if (info.banner_url) state.channelProfile.banner_url = info.banner_url;
       if (!state.channelProfile.avatar_url && info.avatar_url) state.channelProfile.avatar_url = info.avatar_url;
       if (info.display_name) state.channelProfile.display_name = info.display_name;
       renderChannelProfileHeader();
@@ -14605,8 +14719,11 @@ function renderMsPickerGamesGrid() {
     ${games
       .map(
         (g) => `<div class="game-card ms-pick-game" data-game="${escapeHtml(g.name)}">
-          <img class="game-art" style="aspect-ratio:3/4" src="${escapeHtml(g.box_art_url)}" loading="lazy" alt="" />
-          <div class="game-info"><div class="game-name">${escapeHtml(g.name)}</div><div class="game-viewers">${fmtCompact(g.viewers_count)}</div></div>
+          <div class="game-art-wrap">
+            <img class="game-art" style="aspect-ratio:3/4" src="${escapeHtml(g.box_art_url)}" loading="lazy" decoding="async" alt="" />
+            ${Number(g.viewers_count) > 0 ? `<span class="game-viewers-pill">${Icons.user(11)}${escapeHtml(fmtCompact(g.viewers_count))}</span>` : ''}
+          </div>
+          <div class="game-info"><div class="game-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</div></div>
         </div>`
       )
       .join('')}
@@ -15446,6 +15563,10 @@ function setChatReadOnlyMode(readOnly, kind = null) {
     $('chatReplyBanner')?.classList.add('hidden');
     $('chatRoomStateBar')?.classList.add('hidden');
     $('chatRestrictionCard')?.classList.add('hidden');
+    if (state.chatShowUnreadAfterId) {
+      state.chatShowUnreadAfterId = '';
+      $('chatMessages')?.querySelector('.chat-unread-sep')?.remove();
+    }
     $('chatPinnedBar')?.classList.add('hidden');
     $('chatHypeTrainBar')?.classList.add('hidden');
     $('chatEventsBar')?.classList.add('hidden');
@@ -16128,6 +16249,10 @@ function renderChatRoomState() {
     bar.classList.add('hidden');
     bar.innerHTML = '';
     $('chatRestrictionCard')?.classList.add('hidden');
+    if (state.chatShowUnreadAfterId) {
+      state.chatShowUnreadAfterId = '';
+      $('chatMessages')?.querySelector('.chat-unread-sep')?.remove();
+    }
     return;
   }
   const rs = state.chatRoomState || {};
@@ -18061,18 +18186,36 @@ function updateTopWhispersBadge() {
 }
 
 async function openWhisperWithUser(peer) {
+  if (!peer) return;
+  if (IS_TAB_WINDOW) {
+    getTabParentBridge()?.actionToMain(TAB_ID, { action: 'open_whisper', peer });
+    return;
+  }
   if (!getActiveAccount()) {
     showToast(t('toast_whisper_login'));
     return;
   }
   const pop = $('whispersPopover');
   if (!pop) return;
+  if (IS_POPOUT_ONLY && pop.parentElement !== document.body) {
+    document.body.appendChild(pop);
+    pop.style.position = 'fixed';
+    pop.style.top = '44px';
+    pop.style.right = '14px';
+    pop.style.zIndex = '950';
+  }
   $('dropsPopover')?.classList.add('hidden');
+  $('downloadsPopover')?.classList.add('hidden');
   $('accountDropdown')?.classList.add('hidden');
 
-  const existing = (state.whisperThreads || []).find(
-    (t) => (peer.peer_id && t.peer_id === peer.peer_id) || (peer.peer_login && t.peer_login.toLowerCase() === peer.peer_login.toLowerCase())
-  );
+  const findExisting = (pid, plogin) =>
+    (state.whisperThreads || []).find(
+      (th) =>
+        (pid && th.peer_id === pid) ||
+        (plogin && th.peer_login && th.peer_login.toLowerCase() === plogin.toLowerCase())
+    );
+
+  const existing = findExisting(peer.peer_id, peer.peer_login);
   state.activeWhisperThread = existing
     ? { ...existing }
     : {
@@ -18086,6 +18229,23 @@ async function openWhisperWithUser(peer) {
   state.whisperMessages = [];
   pop.classList.remove('hidden');
   renderWhispersPopover();
+
+  if (!state.activeWhisperThread.peer_id && state.activeWhisperThread.peer_login) {
+    try {
+      const prof = await invoke('fetch_user_profile', { login: state.activeWhisperThread.peer_login });
+      if (prof?.id && state.activeWhisperThread?.peer_login?.toLowerCase() === String(peer.peer_login || '').toLowerCase()) {
+        state.activeWhisperThread.peer_id = prof.id;
+        if (!state.activeWhisperThread.peer_avatar && prof.avatar_url) {
+          state.activeWhisperThread.peer_avatar = prof.avatar_url;
+        }
+        const byId = findExisting(prof.id, '');
+        if (byId && !state.activeWhisperThread.id) {
+          state.activeWhisperThread = { ...byId };
+        }
+        renderWhispersPopover();
+      }
+    } catch (_) {}
+  }
 
   if (state.activeWhisperThread.id) {
     try {
@@ -20090,10 +20250,12 @@ function syncChatResumePill() {
   resumePill.classList.toggle('hidden', !show);
   if (show) {
     const n = state.chatPausedUnreadCount || 0;
-    resumePill.textContent =
-      n > 0
-        ? `${n} · ${t('chat_resume')}`
-        : t('chat_resume');
+    const lbl = n > 0 ? `${n} · ${t('chat_resume')}` : t('chat_resume');
+    const html = `${Icons.arrowDown(12)}<span>${escapeHtml(lbl)}</span>`;
+    if (resumePill.dataset.lastHtml !== html) {
+      resumePill.dataset.lastHtml = html;
+      resumePill.innerHTML = html;
+    }
   }
 }
 
@@ -21005,6 +21167,15 @@ function rerenderChatMessagesInPlace() {
   box.innerHTML = '';
   if (state.chatRecentMsgs?.length) {
     renderChatMessageBatch(state.chatRecentMsgs, { isRerender: true });
+    if (state.chatShowUnreadAfterId) {
+      const anchor = box.querySelector(`.chat-row[data-msgid="${CSS.escape(state.chatShowUnreadAfterId)}"]`);
+      if (anchor && anchor.nextElementSibling) {
+        const sep = document.createElement('div');
+        sep.className = 'chat-unread-sep';
+        sep.innerHTML = `<span class="chat-unread-line"></span><span class="chat-unread-pill">${escapeHtml(t('chat_new_messages'))}</span><span class="chat-unread-line"></span>`;
+        anchor.insertAdjacentElement('afterend', sep);
+      }
+    }
   }
   if (wasPaused) {
     state.chatProgrammaticScrollUntil = performance.now() + 260;
@@ -29590,6 +29761,7 @@ function bindTauriEvents() {
   listen('app-entered-tray', () => {
     if (IS_POPOUT_WINDOW) return;
     state.inTray = true;
+    stopDashHeroPreview(true);
     destroyAllStreamTabIframes();
     flushWatchStatsTick();
     if (state.msActive) exitMultiStream(false);
@@ -29608,6 +29780,7 @@ function bindTauriEvents() {
     if (wasInTray) {
       loadSidebarExtras(true);
       if (getActiveAccount()) refreshWhisperThreads();
+      if (state.view === 'dashboard') scheduleDashHeroPreviewSync(260);
     }
   });
 
@@ -30006,19 +30179,20 @@ function bindEvents() {
       const grid = sec.querySelector('.search-channels-grid');
       grid.innerHTML = items
         .map(
-          (ch, idx) => `<div class="channel-result-card ${ch.is_live ? 'is-live' : ''}" data-cidx="${idx}">
+          (ch, idx) => `<div class="channel-result-card ${ch.is_live ? 'is-live' : 'is-offline'}" data-cidx="${idx}">
             <div class="channel-result-avatar-wrap">
-              <img class="channel-result-avatar" src="${escapeHtml(ch.avatar_url || '')}" loading="lazy" alt="" />
+              <img class="channel-result-avatar" src="${escapeHtml(ch.avatar_url || '')}" loading="lazy" decoding="async" alt="" />
               ${ch.is_live ? `<span class="avatar-live-tag">${escapeHtml(t('live_badge'))}</span>` : ''}
             </div>
             <div class="channel-result-info">
               <div class="channel-result-name">${escapeHtml(ch.channel_name || ch.channel_login)}</div>
               <div class="channel-result-status ${ch.is_live ? 'live' : ''}">${
                 ch.is_live
-                  ? `${escapeHtml(t('live_now'))} · ${escapeHtml(t('unit_viewers', { n: fmtCompact(ch.viewer_count) }))}${ch.game_name ? ' · ' + escapeHtml(ch.game_name) : ''}`
+                  ? (ch.game_name ? escapeHtml(ch.game_name) : escapeHtml(t('live_now')))
                   : escapeHtml(t('search_ch_offline_sub'))
               }</div>
             </div>
+            ${ch.is_live && Number(ch.viewer_count) > 0 ? `<div class="channel-tile-right"><span class="channel-tile-viewers">${Icons.user(10)}${escapeHtml(fmtCompact(ch.viewer_count))}</span></div>` : ''}
           </div>`
         )
         .join('');
@@ -30064,10 +30238,12 @@ function bindEvents() {
       grid.innerHTML = items
         .map(
           (g) => `<div class="game-card" data-game="${escapeHtml(g.name)}">
-            <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" alt="" />
+            <div class="game-art-wrap">
+              <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" decoding="async" alt="" />
+              ${Number(g.viewers_count) > 0 ? `<span class="game-viewers-pill">${Icons.user(11)}${escapeHtml(fmtCompact(g.viewers_count))}</span>` : ''}
+            </div>
             <div class="game-info">
-              <div class="game-name">${escapeHtml(g.name)}</div>
-              <div class="game-viewers">${escapeHtml(t('unit_viewers', { n: fmtCompact(g.viewers_count) }))}</div>
+              <div class="game-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</div>
             </div>
           </div>`
         )
@@ -33072,8 +33248,10 @@ function bindEvents() {
       }
       flushHiddenChatRerenderIfNeeded();
       if (state.view === 'stats') syncStatsLiveClock();
+      if (state.view === 'dashboard') scheduleDashHeroPreviewSync(240);
     } else {
       stopStatsLiveClock();
+      stopDashHeroPreview(true);
     }
   });
   resumePill.addEventListener('mouseleave', (e) => {
@@ -33091,6 +33269,13 @@ function bindEvents() {
   });
   window.addEventListener('blur', () => {
     reconcileChatHoverPause();
+    stopDashHeroPreview(true);
+  });
+  window.addEventListener('focus', () => {
+    if (state.view === 'dashboard') scheduleDashHeroPreviewSync(220);
+  });
+  window.addEventListener('beforeunload', () => {
+    stopDashHeroPreview(false);
   });
   const saveChatCaret = () => {
     const inp = $('chatInput');
@@ -33333,6 +33518,10 @@ function bindEvents() {
       return;
     }
     $('chatRestrictionCard')?.classList.add('hidden');
+    if (state.chatShowUnreadAfterId) {
+      state.chatShowUnreadAfterId = '';
+      $('chatMessages')?.querySelector('.chat-unread-sep')?.remove();
+    }
     const replySnap = state.chatReplyTarget ? { ...state.chatReplyTarget } : null;
     // Optional 7TV-style identical message bypass (alternates invisible U+E0000 suffix when enabled)
     let wireTxt = txt;
@@ -34011,6 +34200,7 @@ async function openChatViewersPanel(forceRefresh = false) {
 
 // ==================== CUSTOMIZABLE XTRAPLUS HOME DASHBOARD (TvHomeRows parity) ====================
 const DEFAULT_HOME_ROWS = [
+  { id: 'hero', enabled: true },
   { id: 'followed', enabled: true },
   { id: 'favorites', enabled: false },
   { id: 'multistreams', enabled: true },
@@ -34027,7 +34217,12 @@ const DEFAULT_HOME_ROWS = [
 
 function getConfiguredHomeRows() {
   const rows = state.config?.ui?.home_rows;
-  if (Array.isArray(rows) && rows.length) return rows;
+  if (Array.isArray(rows) && rows.length) {
+    if (!rows.some((r) => r.id === 'hero')) {
+      return [{ id: 'hero', enabled: true }, ...rows];
+    }
+    return rows;
+  }
   return DEFAULT_HOME_ROWS.map((r) => ({ ...r }));
 }
 
@@ -34055,6 +34250,7 @@ function getHomeRowMeta(id) {
     };
   }
   const map = {
+    hero: { title: t('dash_row_hero'), icon: () => Icons.sparkles(15) },
     followed: { title: t('dash_row_followed'), icon: () => Icons.heart(15), seeAll: () => { state.followingTab = 'live'; navigate('following'); } },
     favorites: { title: t('dash_row_favorites'), icon: () => Icons.star(15), seeAll: () => { state.followingTab = 'live'; navigate('following'); } },
     multistreams: { title: t('dash_row_multistreams'), icon: () => Icons.grid(15) },
@@ -34071,6 +34267,236 @@ function getHomeRowMeta(id) {
   return map[id] || { title: id, icon: () => Icons.sliders(15) };
 }
 
+let _dashDomRefreshTimer = null;
+function scheduleDashDomRefresh() {
+  if (state.view !== 'dashboard') return;
+  if (_dashDomRefreshTimer) return;
+  _dashDomRefreshTimer = setTimeout(() => {
+    _dashDomRefreshTimer = null;
+    if (state.view === 'dashboard') renderHomeDashboardDom();
+  }, 55);
+}
+
+// ==================== AIRTIGHT HOME HERO LIVE PREVIEW (0% BACKGROUND GUARANTEE) ====================
+let _dashHeroPreviewGen = 0;
+let _dashHeroStartTimer = null;
+let _dashHeroObserver = null;
+let _dashHeroObservedEl = null;
+
+function isDashHeroRowEnabled() {
+  const rows = getConfiguredHomeRows();
+  const row = rows.find((r) => r.id === 'hero');
+  return Boolean(row && row.enabled);
+}
+
+function canDashHeroPreviewRun() {
+  if (IS_POPOUT_WINDOW) return false;
+  if (state.view !== 'dashboard') return false;
+  if (state.inTray || document.hidden || !document.hasFocus()) return false;
+  if (state.config?.player?.hover_video_preview === false) return false;
+  if (!isDashHeroRowEnabled()) return false;
+  if (!state.dashHeroInViewport) return false;
+  if (state.cardHoverHls || state.cardHoverEl || state.sidebarHoverHls) return false;
+  const heroCard = $('dashboardRows')?.querySelector(':scope > .dash-row-hero .dash-hero-card');
+  if (!heroCard || !heroCard.isConnected || !heroCard.dataset.heroLogin) return false;
+  return Boolean(window.Hls && window.Hls.isSupported());
+}
+
+function stopDashHeroPreview(keepObserver = false) {
+  _dashHeroPreviewGen++;
+  clearTimeout(_dashHeroStartTimer);
+  _dashHeroStartTimer = null;
+  const hadActive = Boolean(state.dashHeroPreviewHls || state.dashHeroPreviewLogin);
+  if (state.dashHeroPreviewHls) {
+    try {
+      state.dashHeroPreviewHls.stopLoad();
+      state.dashHeroPreviewHls.detachMedia();
+      state.dashHeroPreviewHls.destroy();
+    } catch (_) {}
+    state.dashHeroPreviewHls = null;
+  }
+  const vid = state.dashHeroPreviewVideoEl || $('dashboardRows')?.querySelector('.dash-hero-video');
+  if (vid) {
+    try {
+      vid.pause();
+      vid.removeAttribute('src');
+      vid.load();
+      vid.classList.remove('ready');
+    } catch (_) {}
+  }
+  state.dashHeroPreviewVideoEl = null;
+  state.dashHeroPreviewLogin = null;
+  $('dashboardRows')?.querySelector('.dash-hero-card')?.classList.remove('preview-ready');
+  if (!keepObserver) {
+    if (_dashHeroObserver) {
+      try { _dashHeroObserver.disconnect(); } catch (_) {}
+      _dashHeroObserver = null;
+    }
+    _dashHeroObservedEl = null;
+    state.dashHeroInViewport = false;
+  }
+  if (hadActive) {
+    diagLog('PREVIEW', '[hero] Aperçu arrêté (0% GPU)');
+  }
+}
+
+function scheduleDashHeroPreviewSync(delayMs = 220) {
+  clearTimeout(_dashHeroStartTimer);
+  _dashHeroStartTimer = null;
+  if (!canDashHeroPreviewRun()) {
+    stopDashHeroPreview(true);
+    return;
+  }
+  _dashHeroStartTimer = setTimeout(() => {
+    _dashHeroStartTimer = null;
+    syncDashHeroPreviewNow();
+  }, delayMs);
+}
+
+async function syncDashHeroPreviewNow() {
+  if (!canDashHeroPreviewRun()) {
+    stopDashHeroPreview(true);
+    return;
+  }
+  const heroCard = $('dashboardRows')?.querySelector(':scope > .dash-row-hero .dash-hero-card');
+  const videoEl = heroCard?.querySelector('.dash-hero-video');
+  const login = heroCard?.dataset.heroLogin || '';
+  if (!heroCard || !videoEl || !login) {
+    stopDashHeroPreview(true);
+    return;
+  }
+  if (state.dashHeroPreviewLogin === login && state.dashHeroPreviewHls && state.dashHeroPreviewVideoEl === videoEl) {
+    if (videoEl.paused) videoEl.play().catch(() => {});
+    return;
+  }
+
+  stopDashHeroPreview(true);
+  const myGen = ++_dashHeroPreviewGen;
+  state.dashHeroPreviewLogin = login;
+  state.dashHeroPreviewVideoEl = videoEl;
+  const t0 = performance.now();
+
+  try {
+    const url = await invoke('resolve_preview_url', { channel: login });
+    if (myGen !== _dashHeroPreviewGen || !url || !canDashHeroPreviewRun() || !videoEl.isConnected) {
+      if (myGen === _dashHeroPreviewGen) stopDashHeroPreview(true);
+      return;
+    }
+    const h = new window.Hls({
+      enableWorker: true,
+      lowLatencyMode: false,
+      autoStartLoad: true,
+      startFragPrefetch: true,
+      abrEwmaDefaultEstimate: 1_800_000,
+      maxBufferLength: 5,
+      maxMaxBufferLength: 8,
+      backBufferLength: 0,
+      liveSyncDurationCount: 2,
+      liveMaxLatencyDurationCount: 6,
+    });
+    state.dashHeroPreviewHls = h;
+
+    let loggedReady = false;
+    const markReady = () => {
+      if (myGen !== _dashHeroPreviewGen || state.dashHeroPreviewHls !== h) return;
+      if (videoEl.videoWidth > 0) {
+        videoEl.classList.add('ready');
+        heroCard.classList.add('preview-ready');
+        if (!loggedReady) {
+          loggedReady = true;
+          diagLog('PREVIEW', `[hero:${login}] 1re frame prête (${Math.round(performance.now() - t0)}ms · ${videoEl.videoWidth}x${videoEl.videoHeight})`);
+        }
+      }
+    };
+    const tryPlay = () => {
+      if (myGen !== _dashHeroPreviewGen || !canDashHeroPreviewRun()) {
+        stopDashHeroPreview(true);
+        return;
+      }
+      videoEl.muted = true;
+      videoEl.play().catch(() => {});
+      markReady();
+    };
+    videoEl.onplaying = markReady;
+    videoEl.onloadeddata = tryPlay;
+    videoEl.oncanplay = tryPlay;
+    videoEl.ontimeupdate = markReady;
+
+    h.on(window.Hls.Events.MANIFEST_PARSED, (_ev, data) => {
+      if (myGen !== _dashHeroPreviewGen || !canDashHeroPreviewRun()) {
+        stopDashHeroPreview(true);
+        return;
+      }
+      const lvls = data?.levels || h.levels || [];
+      const lvlIdx = pickPreviewVideoLevel(lvls, 480);
+      if (lvlIdx >= 0) {
+        h.currentLevel = lvlIdx;
+        h.nextLevel = lvlIdx;
+      }
+      videoEl.muted = true;
+      videoEl.play().catch(() => {});
+    });
+
+    h.on(window.Hls.Events.ERROR, (_ev, data) => {
+      if (data.fatal && state.dashHeroPreviewHls === h) {
+        if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
+          h.recoverMediaError();
+        } else {
+          stopDashHeroPreview(true);
+        }
+      }
+    });
+
+    h.loadSource(url);
+    h.attachMedia(videoEl);
+  } catch (_) {
+    if (myGen === _dashHeroPreviewGen) stopDashHeroPreview(true);
+  }
+}
+
+function attachDashHeroObserver(heroCardEl) {
+  if (!heroCardEl || !heroCardEl.isConnected || IS_POPOUT_WINDOW) {
+    stopDashHeroPreview(false);
+    return;
+  }
+  if (_dashHeroObservedEl === heroCardEl && _dashHeroObserver) {
+    scheduleDashHeroPreviewSync(180);
+    return;
+  }
+  if (_dashHeroObserver) {
+    try { _dashHeroObserver.disconnect(); } catch (_) {}
+    _dashHeroObserver = null;
+  }
+  _dashHeroObservedEl = heroCardEl;
+  const scrollRoot = $('mainContent') || null;
+  const rect = heroCardEl.getBoundingClientRect();
+  const rootRect = scrollRoot ? scrollRoot.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  const visH = Math.max(0, Math.min(rect.bottom, rootRect.bottom) - Math.max(rect.top, rootRect.top));
+  state.dashHeroInViewport = rect.height > 0 && visH / rect.height >= 0.35;
+
+  if (typeof IntersectionObserver !== 'undefined') {
+    _dashHeroObserver = new IntersectionObserver(
+      (entries) => {
+        const ent = entries[0];
+        const visible = Boolean(ent && ent.isIntersecting && ent.intersectionRatio >= 0.35);
+        state.dashHeroInViewport = visible;
+        if (visible) {
+          scheduleDashHeroPreviewSync(220);
+        } else {
+          stopDashHeroPreview(true);
+        }
+      },
+      { root: scrollRoot, threshold: [0, 0.35, 0.6] }
+    );
+    _dashHeroObserver.observe(heroCardEl);
+  }
+  if (state.dashHeroInViewport) {
+    scheduleDashHeroPreviewSync(220);
+  } else {
+    stopDashHeroPreview(true);
+  }
+}
+
 async function fetchDashboardAsyncData(force = false) {
   if (!force && state._dashFetchInFlight) return state._dashFetchInFlight;
   const run = (async () => {
@@ -34079,10 +34505,29 @@ async function fetchDashboardAsyncData(force = false) {
   const enabledIds = new Set(rows.map((r) => r.id));
   const loggedIn = Boolean(getActiveAccount());
   state.dashLoadedAt = Date.now();
-  const tasks = [];
+  const primaryTasks = [];
+  const deferredTasks = [];
+  const pushPrimary = (p) => primaryTasks.push(p.finally(() => scheduleDashDomRefresh()));
+  const pushDeferred = (fn) => deferredTasks.push(fn);
 
+  // High-priority top-of-page data (Hero, Popular fallback, Recommended, Resume, Summary stats)
+  if ((enabledIds.has('popular') || enabledIds.has('hero')) && (force || !state.topStreams.length)) {
+    pushPrimary(loadTopStreams().catch(() => {}));
+  }
+  if (loggedIn && enabledIds.has('resume') && force) {
+    pushPrimary(loadContinueWatchingVods(true).catch(() => {}));
+  }
+  if (loggedIn && (enabledIds.has('stats') || enabledIds.has('recent_channels') || enabledIds.has('hero'))) {
+    if (force || !state.dashboard) {
+      pushPrimary(
+        invoke('get_dashboard_snapshot')
+          .then((d) => { state.dashboard = d; })
+          .catch(() => {})
+      );
+    }
+  }
   if (enabledIds.has('recommended') && (force || !state.dashRecommended.length)) {
-    tasks.push(
+    pushPrimary(
       (async () => {
         try {
           let seeds = [];
@@ -34107,24 +34552,17 @@ async function fetchDashboardAsyncData(force = false) {
       })()
     );
   }
-  if (loggedIn && (enabledIds.has('stats') || enabledIds.has('recent_channels'))) {
-    if (force || !state.dashboard) {
-      tasks.push(
-        invoke('get_dashboard_snapshot')
-          .then((d) => { state.dashboard = d; })
-          .catch(() => {})
-      );
-    }
-  }
+
+  // Lower-page rows deferred slightly so top-of-page paints instantaneously!
   if (loggedIn && enabledIds.has('followed_videos') && (force || !state.dashRecentVods.length)) {
     const logins = [
       ...(state.followedLive || []).map((s) => s.channel_login),
       ...(state.followedOffline || []).map((f) => f.login),
     ].filter(Boolean);
     if (logins.length) {
-      tasks.push(
+      pushDeferred(() =>
         invoke('fetch_followed_recent_vods', { logins: [...new Set(logins)].slice(0, 8) })
-          .then((v) => { state.dashRecentVods = v || []; })
+          .then((v) => { state.dashRecentVods = v || []; scheduleDashDomRefresh(); })
           .catch(() => {})
       );
     }
@@ -34135,21 +34573,15 @@ async function fetchDashboardAsyncData(force = false) {
       ...(state.followedOffline || []).map((f) => f.login),
     ].filter(Boolean);
     if (logins.length) {
-      tasks.push(
+      pushDeferred(() =>
         invoke('fetch_followed_top_clips', { logins: [...new Set(logins)].slice(0, 8) })
-          .then((c) => { state.dashTopClips = c || []; })
+          .then((c) => { state.dashTopClips = c || []; scheduleDashDomRefresh(); })
           .catch(() => {})
       );
     }
   }
-  if (loggedIn && enabledIds.has('resume') && force) {
-    tasks.push(loadContinueWatchingVods(true));
-  }
-  if (enabledIds.has('popular') && (force || !state.topStreams.length)) {
-    tasks.push(loadTopStreams());
-  }
   if (enabledIds.has('games') && (force || !state.topGames.length)) {
-    tasks.push(loadTopGames());
+    pushDeferred(() => loadTopGames().then(() => scheduleDashDomRefresh()).catch(() => {}));
   }
 
   for (const r of rows) {
@@ -34157,25 +34589,31 @@ async function fetchDashboardAsyncData(force = false) {
       const meta = getHomeRowMeta(r.id);
       const effLang = getEffectiveLang(state.langFilter);
       const langs = meta.langMode === 'all' ? [] : (effLang && effLang !== 'all' ? [effLang] : []);
-      tasks.push(
+      pushDeferred(() =>
         invoke('fetch_top_streams_page', { languages: langs, game: meta.catName, sort: 'VIEWER_COUNT', limit: 10, after: null })
-          .then((p) => { state.dashCustomCache[r.id] = p?.streams || []; })
+          .then((p) => { state.dashCustomCache[r.id] = p?.streams || []; scheduleDashDomRefresh(); })
           .catch(() => {})
       );
     } else if (r.id.startsWith('lang:') && (force || !state.dashCustomCache[r.id])) {
       const code = r.id.slice(5);
-      tasks.push(
+      pushDeferred(() =>
         invoke('fetch_top_streams_page', { languages: [code], game: null, sort: 'VIEWER_COUNT', limit: 10, after: null })
-          .then((p) => { state.dashCustomCache[r.id] = p?.streams || []; })
+          .then((p) => { state.dashCustomCache[r.id] = p?.streams || []; scheduleDashDomRefresh(); })
           .catch(() => {})
       );
     }
   }
 
-  if (tasks.length) {
-    await Promise.all(tasks);
-    if (state.view === 'dashboard') renderHomeDashboardDom();
-  }
+  const deferredPromise = deferredTasks.length
+    ? new Promise((resolve) => {
+        setTimeout(() => {
+          Promise.all(deferredTasks.map((fn) => fn())).finally(resolve);
+        }, 90);
+      })
+    : Promise.resolve();
+
+  await Promise.all([...primaryTasks, deferredPromise]);
+  if (state.view === 'dashboard') renderHomeDashboardDom();
   } finally {
     state._dashFetchInFlight = null;
   }
@@ -34184,12 +34622,65 @@ async function fetchDashboardAsyncData(force = false) {
   return run;
 }
 
+function renderHomeDashboardSummary() {
+  const strip = $('dashSummaryStrip');
+  const sub = $('dashSubtitle');
+  if (!strip) return;
+  const loggedIn = Boolean(getActiveAccount());
+  const liveCount = loggedIn ? filterHiddenCategoryStreams(state.followedLive || []).length : 0;
+  const resumeCount = loggedIn ? (state.viewedVods || []).length : 0;
+  const tot = state.dashboard?.totals;
+  const adsBlocked = Number(tot?.ads_blocked_breaks ?? tot?.ad_pubs_blocked ?? tot?.total_ads_blocked ?? 0);
+  const sig = `${getAppLanguage()}|${liveCount}|${resumeCount}|${adsBlocked}`;
+  if (strip.dataset.sumSig === sig) return;
+  strip.dataset.sumSig = sig;
+
+  const chips = [];
+  if (liveCount > 0) {
+    chips.push(
+      `<button type="button" class="dash-sum-chip is-live" data-dsum="live"><span class="dash-sum-dot"></span><span>${escapeHtml(t('dash_sum_live', { n: liveCount }))}</span></button>`
+    );
+  }
+  if (resumeCount > 0) {
+    chips.push(
+      `<button type="button" class="dash-sum-chip" data-dsum="resume">${Icons.clock(12)}<span>${escapeHtml(t('dash_sum_resume', { n: resumeCount }))}</span></button>`
+    );
+  }
+  if (adsBlocked > 0) {
+    chips.push(
+      `<button type="button" class="dash-sum-chip" data-dsum="stats">${Icons.shield(12)}<span>${escapeHtml(t('dash_sum_ads', { n: adsBlocked.toLocaleString() }))}</span></button>`
+    );
+  }
+
+  if (!chips.length) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    sub?.classList.remove('hidden');
+    return;
+  }
+  strip.innerHTML = chips.join('');
+  strip.classList.remove('hidden');
+  sub?.classList.add('hidden');
+  strip.querySelector('[data-dsum="live"]')?.addEventListener('click', () => {
+    state.followingTab = 'live';
+    navigate('following');
+  });
+  strip.querySelector('[data-dsum="resume"]')?.addEventListener('click', () => {
+    state.followingTab = 'continue';
+    navigate('following');
+  });
+  strip.querySelector('[data-dsum="stats"]')?.addEventListener('click', () => {
+    navigate('stats');
+  });
+}
+
 function renderHomeDashboard(fetchFresh = false) {
   renderHomeDashboardDom();
   return fetchDashboardAsyncData(Boolean(fetchFresh));
 }
 
 function renderHomeDashboardDom() {
+  renderHomeDashboardSummary();
   const wrap = $('dashboardRows');
   if (!wrap) return;
   const loggedIn = Boolean(getActiveAccount());
@@ -34207,6 +34698,21 @@ function renderHomeDashboardDom() {
   const rows = getConfiguredHomeRows().filter((r) => r.enabled && (loggedIn || !accountOnlyRows.has(r.id)));
   const langKey = getAppLanguage();
 
+  const openTabLogins = new Set();
+  for (const tb of state.streamTabs || []) {
+    if (tb.channel_login) openTabLogins.add(String(tb.channel_login).toLowerCase());
+    if (tb.ms_active && Array.isArray(tb.ms_tiles)) {
+      for (const mt of tb.ms_tiles) {
+        if (mt?.login) openTabLogins.add(String(mt.login).toLowerCase());
+      }
+    }
+  }
+  if (state.msActive && Array.isArray(state.msTiles)) {
+    for (const mt of state.msTiles) {
+      if (mt?.login) openTabLogins.add(String(mt.login).toLowerCase());
+    }
+  }
+
   // Reuse unchanged rows in-place (zero innerHTML wipe -> eliminates double-flash & keeps hover previews alive!)
   const existingById = new Map();
   wrap.querySelectorAll(':scope > .dash-row[data-row-id]').forEach((el) => {
@@ -34214,7 +34720,7 @@ function renderHomeDashboardDom() {
   });
   wrap.querySelectorAll(':scope > .dash-row-skel').forEach((el) => el.remove());
 
-  const makeRowShell = (rowId, sig, meta, extraAction = null) => {
+  const makeRowShell = (rowId, sig, meta, extraAction = null, hasCarousel = false) => {
     const sec = document.createElement('div');
     sec.className = 'dash-row';
     sec.dataset.rowId = rowId;
@@ -34222,14 +34728,39 @@ function renderHomeDashboardDom() {
     const head = document.createElement('div');
     head.className = 'dash-row-head';
     head.innerHTML = `<div class="dash-row-title"><span class="dash-row-ico">${meta.icon()}</span><span>${escapeHtml(meta.title)}</span></div>`;
+    const controls = document.createElement('div');
+    controls.className = 'dash-row-controls';
+    if (hasCarousel) {
+      const btnPrev = document.createElement('button');
+      btnPrev.type = 'button';
+      btnPrev.className = 'dash-car-arrow';
+      btnPrev.setAttribute('aria-label', 'Previous');
+      btnPrev.innerHTML = Icons.chevronLeft(14);
+      btnPrev.onclick = () => {
+        const track = sec.querySelector(':scope > .dash-carousel-track');
+        if (track) track.scrollBy({ left: -Math.max(460, Math.round(track.clientWidth * 0.78)), behavior: 'smooth' });
+      };
+      const btnNext = document.createElement('button');
+      btnNext.type = 'button';
+      btnNext.className = 'dash-car-arrow';
+      btnNext.setAttribute('aria-label', 'Next');
+      btnNext.innerHTML = Icons.chevronRight(14);
+      btnNext.onclick = () => {
+        const track = sec.querySelector(':scope > .dash-carousel-track');
+        if (track) track.scrollBy({ left: Math.max(460, Math.round(track.clientWidth * 0.78)), behavior: 'smooth' });
+      };
+      controls.appendChild(btnPrev);
+      controls.appendChild(btnNext);
+    }
     if (meta.seeAll || extraAction) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'dash-see-all';
       btn.innerHTML = `<span>${escapeHtml(t('dash_see_all'))}</span>${Icons.chevronRight(13)}`;
       btn.onclick = extraAction || meta.seeAll;
-      head.appendChild(btn);
+      controls.appendChild(btn);
     }
+    if (controls.childElementCount) head.appendChild(controls);
     sec.appendChild(head);
     return sec;
   };
@@ -34246,19 +34777,19 @@ function renderHomeDashboardDom() {
   };
 
   const reuseOrUpdateStreamRow = (rowId, meta, list, extraAction = null) => {
-    const shellSig = `${langKey}|${meta.title}`;
+    const shellSig = `${langKey}|${meta.title}|car`;
     const prev = existingById.get(rowId);
     if (prev && prev.dataset.rowSig === shellSig) {
-      const grid = prev.querySelector(':scope > .dash-carousel');
+      const grid = prev.querySelector(':scope > .dash-carousel-track');
       if (grid) {
         renderStreamGrid(grid, list);
         orderedNodes.push(prev);
         return;
       }
     }
-    const sec = makeRowShell(rowId, shellSig, meta, extraAction);
+    const sec = makeRowShell(rowId, shellSig, meta, extraAction, true);
     const grid = document.createElement('div');
-    grid.className = 'dash-carousel';
+    grid.className = 'dash-carousel-track';
     renderStreamGrid(grid, list);
     sec.appendChild(grid);
     orderedNodes.push(sec);
@@ -34268,7 +34799,175 @@ function renderHomeDashboardDom() {
     const id = entry.id;
     const meta = getHomeRowMeta(id);
 
-    if (id === 'followed') {
+    if (id === 'hero') {
+      const followedPool = loggedIn ? filterHiddenCategoryStreams(state.followedLive || []) : [];
+      const sortedFollowed = [...followedPool].sort((a, b) => {
+        const fa = isFavoriteChannel(a.channel_login) ? 1 : 0;
+        const fb = isFavoriteChannel(b.channel_login) ? 1 : 0;
+        if (fa !== fb) return fb - fa;
+        return (Number(b.viewer_count) || 0) - (Number(a.viewer_count) || 0);
+      });
+      const isFromFollowed = sortedFollowed.length > 0;
+      const candidates = (isFromFollowed ? sortedFollowed : filterHiddenCategoryStreams(state.topStreams || [])).slice(0, 4);
+      if (!candidates.length) continue;
+      const selectedLogin = (state.dashHeroLogin || '').toLowerCase();
+      const hero = candidates.find((s) => (s.channel_login || '').toLowerCase() === selectedLogin) || candidates[0];
+      const heroLow = (hero.channel_login || '').toLowerCase();
+      // Keep viewer_count & uptime out of sig so periodic stat refreshes update in-place without restarting the live preview!
+      const sig = `${langKey}|${heroLow}|${hero.title || ''}|${hero.game_name || ''}|${candidates.map((c) => c.channel_login).join(',')}|${isFavoriteChannel(heroLow) ? 1 : 0}`;
+      const prevHero = existingById.get(id);
+      if (prevHero && prevHero.dataset.rowSig === sig) {
+        const vBadge = prevHero.querySelector('[data-hero-vbadge]');
+        if (vBadge && Number(hero.viewer_count) > 0) {
+          vBadge.innerHTML = `${Icons.user(10)}${escapeHtml(Number(hero.viewer_count).toLocaleString())}`;
+        }
+        const vMeta = prevHero.querySelector('[data-hero-vmeta]');
+        if (vMeta && Number(hero.viewer_count) > 0) {
+          vMeta.textContent = t('unit_viewers', { n: Number(hero.viewer_count).toLocaleString() });
+        }
+        const upEl = prevHero.querySelector('[data-hero-uptime]');
+        if (upEl && hero.started_at) {
+          upEl.textContent = fmtUptime(hero.started_at);
+        }
+        orderedNodes.push(prevHero);
+      } else {
+        reuseOrBuild(id, sig, () => {
+          const sec = document.createElement('div');
+          sec.className = 'dash-row dash-row-hero';
+          sec.dataset.rowId = id;
+          sec.dataset.rowSig = sig;
+          const av = hero.avatar_url || findKnownAvatar(hero.channel_login);
+          const rawThumb = hero.thumbnail_url
+            ? String(hero.thumbnail_url).replace('{width}', '640').replace('{height}', '360')
+            : '';
+          const thumbUrl = hero.is_live !== false ? buildFreshLiveThumbUrl(rawThumb) : rawThumb;
+          const isFav = isFavoriteChannel(hero.channel_login);
+          const tags = Array.isArray(hero.tags) ? hero.tags.filter(Boolean).slice(0, 4) : [];
+          const uptime = hero.started_at ? fmtUptime(hero.started_at) : '';
+          const eyebrow = isFromFollowed ? t('dash_hero_eyebrow') : t('dash_hero_eyebrow_top');
+
+          sec.innerHTML = `
+            <div class="dash-hero-card" data-hero-login="${escapeHtml(heroLow)}">
+              <div class="dash-hero-bg-layer" aria-hidden="true"></div>
+              <div class="dash-hero-media thumb-wrap">
+                <img class="thumb-img" src="${escapeHtml(thumbUrl)}" decoding="async" alt="" />
+                <video class="dash-hero-video" muted playsinline autoplay></video>
+                <div class="thumb-badge-tl">
+                  <span class="badge-live">${escapeHtml(t('live_badge'))}</span>
+                  ${Number(hero.viewer_count) > 0 ? `<span class="badge-dark" data-hero-vbadge="1">${Icons.user(10)}${escapeHtml(Number(hero.viewer_count).toLocaleString())}</span>` : ''}
+                </div>
+                <span class="dash-hero-preview-badge">${Icons.volumeOff(10)}<span>${escapeHtml(t('ch_preview_badge'))}</span></span>
+                ${uptime ? `<div class="thumb-badge-br"><span class="badge-dark" data-hero-uptime="1">${escapeHtml(uptime)}</span></div>` : ''}
+                <div class="dash-hero-hover-play"><span class="dash-hero-play-circle">${Icons.play(18)}</span></div>
+              </div>
+              <div class="dash-hero-body">
+                <div>
+                  <div class="dash-hero-eyebrow">${Icons.sparkles(12)}<span>${escapeHtml(eyebrow)}</span></div>
+                  <div class="dash-hero-streamer-row">
+                    ${av ? `<img class="dash-hero-av" src="${escapeHtml(av)}" decoding="async" alt="" />` : `<div class="dash-hero-av dash-hero-av-fb">${escapeHtml((hero.channel_name || hero.channel_login || '?')[0].toUpperCase())}</div>`}
+                    <div class="dash-hero-ident">
+                      <div class="dash-hero-name-row">
+                        <button type="button" class="dash-hero-name" data-hero-profile="1">${escapeHtml(hero.channel_name || hero.channel_login)}</button>
+                        ${isFav ? `<span class="card-fav-star">${Icons.starFilled(13)}</span>` : ''}
+                      </div>
+                      <div class="dash-hero-cat-line">
+                        ${hero.game_name ? `<button type="button" class="dash-hero-cat-btn" data-hero-cat="1">${escapeHtml(hero.game_name)}</button>` : ''}
+                        ${Number(hero.viewer_count) > 0 ? `<span class="dash-hero-sep">·</span><span data-hero-vmeta="1">${escapeHtml(t('unit_viewers', { n: Number(hero.viewer_count).toLocaleString() }))}</span>` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div class="dash-hero-title" title="${escapeHtml(hero.title || '')}">${escapeHtml(hero.title || hero.channel_name || '')}</div>
+                  ${tags.length ? `<div class="dash-hero-tags">${tags.map((tg) => `<span class="stream-tag-pill" data-hero-tag="${escapeHtml(tg)}">${escapeHtml(tg)}</span>`).join('')}</div>` : ''}
+                </div>
+                <div class="dash-hero-bottom">
+                  <div class="dash-hero-actions">
+                    <button type="button" class="btn primary small" data-hero-watch="1">${Icons.play(12)}<span>${escapeHtml(t('ch_watch_lbl'))}</span></button>
+                    <button type="button" class="btn secondary small" data-hero-multi="1">${Icons.grid(13)}<span>+ Multi-Stream</span></button>
+                    <button type="button" class="btn secondary small" data-hero-pip="1">${Icons.pipOverlay(13)}<span>${escapeHtml(t('btn_overlay'))}</span></button>
+                  </div>
+                  ${
+                    candidates.length > 1
+                      ? `<div class="dash-hero-switcher">
+                          ${candidates
+                            .map((c) => {
+                              const cLow = (c.channel_login || '').toLowerCase();
+                              const cAv = c.avatar_url || findKnownAvatar(c.channel_login);
+                              return `<button type="button" class="dash-hero-dot-btn ${cLow === heroLow ? 'active' : ''}" data-hero-pick="${escapeHtml(cLow)}" title="${escapeHtml(c.channel_name || c.channel_login)}">
+                                ${cAv ? `<img class="dash-hero-dot-av" src="${escapeHtml(cAv)}" loading="lazy" decoding="async" alt="" />` : `<span class="dash-hero-dot-av dash-hero-dot-fb">${escapeHtml((c.channel_name || c.channel_login || '?')[0].toUpperCase())}</span>`}
+                                <span>${escapeHtml(c.channel_name || c.channel_login)}</span>
+                              </button>`;
+                            })
+                            .join('')}
+                        </div>`
+                      : ''
+                  }
+                </div>
+              </div>
+            </div>`;
+
+          const mediaBox = sec.querySelector('.dash-hero-media');
+          const heroImg = mediaBox?.querySelector('.thumb-img');
+          if (heroImg) attachSmartThumbnail(heroImg, hero);
+          if (mediaBox) {
+            mediaBox.onclick = () => {
+              stopDashHeroPreview(false);
+              stopCardHoverPreview();
+              openStream(hero);
+            };
+          }
+          sec.querySelector('[data-hero-watch]')?.addEventListener('click', () => {
+            stopDashHeroPreview(false);
+            stopCardHoverPreview();
+            openStream(hero);
+          });
+          sec.querySelector('[data-hero-multi]')?.addEventListener('click', () => {
+            stopDashHeroPreview(false);
+            stopCardHoverPreview();
+            dispatchWatchShortcutToActiveTarget('multi', hero);
+          });
+          sec.querySelector('[data-hero-pip]')?.addEventListener('click', () => {
+            stopDashHeroPreview(false);
+            stopCardHoverPreview();
+            dispatchWatchShortcutToActiveTarget('pip', hero);
+          });
+          sec.querySelector('[data-hero-profile]')?.addEventListener('click', () => {
+            stopDashHeroPreview(false);
+            stopCardHoverPreview();
+            openChannelProfile({
+              login: hero.channel_login,
+              display_name: hero.channel_name || hero.channel_login,
+              channel_id: hero.channel_id || '',
+              avatar_url: av || '',
+              liveStream: hero,
+            });
+          });
+          sec.querySelector('[data-hero-cat]')?.addEventListener('click', () => {
+            if (hero.game_name) {
+              stopDashHeroPreview(false);
+              stopCardHoverPreview();
+              openBrowseCategory(hero.game_name, '');
+            }
+          });
+          sec.querySelectorAll('[data-hero-tag]').forEach((tgEl) => {
+            tgEl.onclick = (e) => {
+              e.stopPropagation();
+              stopDashHeroPreview(false);
+              stopCardHoverPreview();
+              searchByStreamTag(tgEl.dataset.heroTag || tgEl.textContent || '');
+            };
+          });
+          sec.querySelectorAll('[data-hero-pick]').forEach((btn) => {
+            btn.onclick = () => {
+              stopDashHeroPreview(true);
+              stopCardHoverPreview();
+              state.dashHeroLogin = btn.dataset.heroPick;
+              renderHomeDashboardDom();
+            };
+          });
+          return sec;
+        });
+      }
+    } else if (id === 'followed') {
       const list = filterHiddenCategoryStreams(state.followedLive || []).slice(0, 8);
       if (!list.length) continue;
       reuseOrUpdateStreamRow(id, meta, list);
@@ -34331,14 +35030,14 @@ function renderHomeDashboardDom() {
         return sec;
       });
     } else if (id === 'resume') {
-      const list = (state.viewedVods || []).slice(0, 6);
+      const list = (state.viewedVods || []).slice(0, 8);
       if (!list.length) continue;
-      const sig = `${langKey}|` + list.map((v) => `${v.id}:${v.position_secs}:${v.duration_secs}:${findFullCompletedDownloadForVod(v.id, v.duration_secs)?.id || ''}`).join(',');
+      const sig = `${langKey}|car|` + list.map((v) => `${v.id}:${v.position_secs}:${v.duration_secs}:${findFullCompletedDownloadForVod(v.id, v.duration_secs)?.id || ''}`).join(',');
       const liveByLoginResume = new Map((state.followedLive || []).map((s) => [(s.channel_login || '').toLowerCase(), s]));
       reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
+        const sec = makeRowShell(id, sig, meta, null, true);
         const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
+        grid.className = 'dash-carousel-track';
         grid.innerHTML = list
           .map((v, idx) => {
             const pct = v.duration_secs > 0 ? Math.max(2, Math.min(100, (v.position_secs / v.duration_secs) * 100)) : 0;
@@ -34357,7 +35056,7 @@ function renderHomeDashboardDom() {
                 <div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${pct.toFixed(1)}%"></div></div>
               </div>
               <div class="card-body">
-                ${av ? `<img class="card-avatar" src="${escapeHtml(av)}" alt="" />` : '<div class="card-avatar"></div>'}
+                ${av ? `<img class="card-avatar" src="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : '<div class="card-avatar"></div>'}
                 <div class="card-meta">
                   <div class="card-title">${escapeHtml(v.title || t('vod_fallback'))}</div>
                   <div class="card-channel"><span class="card-channel-name">${escapeHtml(v.channel_name || v.channel_login)}</span></div>
@@ -34420,7 +35119,11 @@ function renderHomeDashboardDom() {
       const hist = state.dashboard?.streamers || [];
       if (!hist.length) continue;
       const liveMap = new Map((state.followedLive || []).map((s) => [s.channel_login.toLowerCase(), s]));
-      const sig = `${langKey}|` + hist.slice(0, 8).map((st) => `${st.channel_login}:${liveMap.has(st.channel_login.toLowerCase()) ? 1 : 0}:${Math.floor((st.watch_ms || 0) / 60000)}`).join(',');
+      const sig = `${langKey}|` + hist.slice(0, 8).map((st) => {
+        const low = st.channel_login.toLowerCase();
+        const lv = liveMap.get(low);
+        return `${low}:${lv ? lv.viewer_count || 1 : 0}:${openTabLogins.has(low) ? 1 : 0}:${Math.floor((st.watch_ms || 0) / 60000)}`;
+      }).join(',');
       reuseOrBuild(id, sig, () => {
         const sec = makeRowShell(id, sig, meta);
         const grid = document.createElement('div');
@@ -34428,14 +35131,21 @@ function renderHomeDashboardDom() {
         grid.innerHTML = hist
           .slice(0, 8)
           .map((st, idx) => {
-            const av = findKnownAvatar(st.channel_login);
-            const isLive = liveMap.has(st.channel_login.toLowerCase());
-            return `<button type="button" class="dash-ch-pill" data-dash-recch="${idx}">
-              ${av ? `<img src="${escapeHtml(av)}" alt="" />` : `<span class="avatar-dot" style="width:32px;height:32px">${escapeHtml((st.channel_name || st.channel_login)[0].toUpperCase())}</span>`}
+            const low = st.channel_login.toLowerCase();
+            const liveS = liveMap.get(low);
+            const av = liveS?.avatar_url || findKnownAvatar(st.channel_login);
+            const isLive = Boolean(liveS);
+            const isOpen = openTabLogins.has(low);
+            return `<button type="button" class="dash-ch-pill${isLive ? ' is-live' : ''}${isOpen ? ' is-open-tab' : ''}" data-dash-recch="${idx}">
+              ${av ? `<img src="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : `<span class="avatar-dot" style="width:32px;height:32px">${escapeHtml((st.channel_name || st.channel_login)[0].toUpperCase())}</span>`}
               <div style="min-width:0;text-align:left;flex:1">
-                <div style="font-weight:700;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(st.channel_name || st.channel_login)}</div>
-                <div style="font-size:11px;color:${isLive ? '#ef4444' : 'var(--muted)'}">${isLive ? `● ${escapeHtml(t('live_now'))}` : fmtDurationMs(st.watch_ms)}</div>
+                <div class="dash-ch-name-row">
+                  <span class="dash-ch-name">${escapeHtml(st.channel_name || st.channel_login)}</span>
+                  ${isOpen ? `<span class="sb-open-tab-pip" title="${escapeHtml(t('nav_watch'))}">${Icons.play(9)}</span>` : ''}
+                </div>
+                <div class="dash-ch-sub">${escapeHtml(isLive ? (liveS.game_name || t('live_now')) : fmtDurationMs(st.watch_ms))}</div>
               </div>
+              ${isLive ? `<span class="dash-ch-live-pill">● ${escapeHtml(fmtCompact(liveS.viewer_count || 0))}</span>` : ''}
             </button>`;
           })
           .join('');
@@ -34451,14 +35161,14 @@ function renderHomeDashboardDom() {
         return sec;
       });
     } else if (id === 'followed_videos') {
-      const list = (state.dashRecentVods || []).slice(0, 6);
+      const list = (state.dashRecentVods || []).slice(0, 8);
       if (!list.length) continue;
       const liveByLogin = new Map((state.followedLive || []).map((s) => [(s.channel_login || '').toLowerCase(), s]));
-      const sig = `${langKey}|` + list.map((v) => `${v.id}:${v.thumbnail_url || ''}:${getViewedVodProgress(v.id)?.position_secs || 0}:${findFullCompletedDownloadForVod(v.id, v.duration_secs || v.length_seconds)?.id || ''}`).join(',');
+      const sig = `${langKey}|car|` + list.map((v) => `${v.id}:${v.thumbnail_url || ''}:${getViewedVodProgress(v.id)?.position_secs || 0}:${findFullCompletedDownloadForVod(v.id, v.duration_secs || v.length_seconds)?.id || ''}`).join(',');
       reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
+        const sec = makeRowShell(id, sig, meta, null, true);
         const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
+        grid.className = 'dash-carousel-track';
         grid.innerHTML = list
           .map((v, idx) => {
             const low = (v.channel_login || '').toLowerCase();
@@ -34484,7 +35194,7 @@ function renderHomeDashboardDom() {
                 ${resumePct > 0 ? `<div class="vod-resume-bar"><div class="vod-resume-fill" style="width:${resumePct.toFixed(1)}%"></div></div>` : ''}
               </div>
               <div class="card-body">
-                ${av ? `<img class="card-avatar" src="${escapeHtml(av)}" alt="" />` : '<div class="card-avatar"></div>'}
+                ${av ? `<img class="card-avatar" src="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : '<div class="card-avatar"></div>'}
                 <div class="card-meta">
                   <div class="card-title">${escapeHtml(v.title || 'VOD')}</div>
                   <div class="card-channel"><span class="card-channel-name">${escapeHtml(v.channel_name || v.channel_login)}</span></div>
@@ -34534,24 +35244,24 @@ function renderHomeDashboardDom() {
         return sec;
       });
     } else if (id === 'followed_clips') {
-      const list = (state.dashTopClips || []).filter((cl) => !isChannelHidden(cl.broadcaster_login)).slice(0, 6);
+      const list = (state.dashTopClips || []).filter((cl) => !isChannelHidden(cl.broadcaster_login)).slice(0, 8);
       if (!list.length) continue;
-      const sig = `${langKey}|` + list.map((cl) => `${cl.id || cl.slug}`).join(',');
+      const sig = `${langKey}|car|` + list.map((cl) => `${cl.id || cl.slug}`).join(',');
       reuseOrBuild(id, sig, () => {
-        const sec = makeRowShell(id, sig, meta);
+        const sec = makeRowShell(id, sig, meta, null, true);
         const grid = document.createElement('div');
-        grid.className = 'dash-carousel';
+        grid.className = 'dash-carousel-track';
         grid.innerHTML = list
           .map((cl, idx) => {
             const av = findKnownAvatar(cl.broadcaster_login);
             return `<article class="stream-card" data-dash-clip="${idx}">
               <div class="thumb-wrap">
-                <img class="thumb-img" src="${escapeHtml(cl.thumbnail_url || '')}" loading="lazy" alt="" />
+                <img class="thumb-img" src="${escapeHtml(cl.thumbnail_url || '')}" loading="lazy" decoding="async" alt="" />
                 <div class="thumb-badge-tr"><button type="button" class="vod-dl-card-btn" data-dash-clip-dl="${idx}" title="${escapeHtml(t('tt_download_clip'))}">${Icons.download(12)}</button></div>
                 <div class="thumb-badge-br"><span class="badge-dark">${Math.round(cl.duration_secs || cl.duration_seconds || 0)}s · ${escapeHtml(t('unit_views', { n: fmtCompact(cl.view_count) }))}</span></div>
               </div>
               <div class="card-body">
-                ${av ? `<img class="card-avatar" src="${escapeHtml(av)}" alt="" />` : '<div class="card-avatar"></div>'}
+                ${av ? `<img class="card-avatar" src="${escapeHtml(av)}" loading="lazy" decoding="async" alt="" />` : '<div class="card-avatar"></div>'}
                 <div class="card-meta">
                   <div class="card-title">${escapeHtml(cl.title || 'Clip')}</div>
                   <div class="card-channel"><span class="card-channel-name">${escapeHtml(cl.broadcaster_name || cl.broadcaster_login)}</span></div>
@@ -34584,32 +35294,37 @@ function renderHomeDashboardDom() {
         return sec;
       });
     } else if (id === 'games') {
-      const list = (state.topGames || []).filter((g) => !isCategoryHidden(g.name)).slice(0, 10);
+      const list = (state.topGames || []).filter((g) => !isCategoryHidden(g.name)).slice(0, 14);
       if (!list.length) continue;
-      const sig = `${langKey}|` + list.map((g) => g.name).join(',');
+      const sig = `${langKey}|car|` + list.map((g) => g.name).join(',');
       const prevGamesRow = existingById.get(id);
       if (prevGamesRow && prevGamesRow.dataset.rowSig === sig) {
         prevGamesRow.querySelectorAll('.game-card[data-dash-game]').forEach((c) => {
           const g = list[Number(c.dataset.dashGame)];
-          const vEl = c.querySelector('.game-viewers');
+          const vEl = c.querySelector('.game-viewers-pill');
           if (g && vEl) {
-            const vTxt = t('unit_viewers', { n: fmtCompact(g.viewers_count) });
-            if (vEl.textContent !== vTxt) vEl.textContent = vTxt;
+            const vHtml = `${Icons.user(11)}${escapeHtml(fmtCompact(g.viewers_count))}`;
+            if (vEl.dataset.vSig !== String(g.viewers_count)) {
+              vEl.dataset.vSig = String(g.viewers_count);
+              vEl.innerHTML = vHtml;
+            }
           }
         });
         orderedNodes.push(prevGamesRow);
       } else {
         reuseOrBuild(id, sig, () => {
-          const sec = makeRowShell(id, sig, meta);
+          const sec = makeRowShell(id, sig, meta, null, true);
           const grid = document.createElement('div');
-          grid.className = 'dash-games-row';
+          grid.className = 'dash-carousel-track dash-games-track';
           grid.innerHTML = list
             .map(
               (g, idx) => `<div class="game-card" data-dash-game="${idx}">
-                <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" alt="" />
+                <div class="game-art-wrap">
+                  <img class="game-art" src="${escapeHtml(g.box_art_url)}" loading="lazy" decoding="async" alt="" />
+                  ${Number(g.viewers_count) > 0 ? `<span class="game-viewers-pill" data-v-sig="${escapeHtml(String(g.viewers_count))}">${Icons.user(11)}${escapeHtml(fmtCompact(g.viewers_count))}</span>` : ''}
+                </div>
                 <div class="game-info">
-                  <div class="game-name">${escapeHtml(g.name)}</div>
-                  <div class="game-viewers">${escapeHtml(t('unit_viewers', { n: fmtCompact(g.viewers_count) }))}</div>
+                  <div class="game-name" title="${escapeHtml(g.name)}">${escapeHtml(g.name)}</div>
                 </div>
               </div>`
             )
@@ -34618,7 +35333,7 @@ function renderHomeDashboardDom() {
             const g = list[Number(c.dataset.dashGame)];
             c.onclick = () => {
               navigate('browse');
-              openBrowseCategory(g.name, g.box_art_url);
+              openBrowseCategory(g.name, g.box_art_url, g.id || '');
             };
           });
           sec.appendChild(grid);
@@ -34665,10 +35380,22 @@ function renderHomeDashboardDom() {
         const strip = document.createElement('div');
         strip.className = 'dash-stat-strip';
         strip.innerHTML = `
-          <div class="dash-stat-card"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_watch_time'))}</span><span class="dash-stat-val">${fmtDurationMs(watchMs)}</span></div>
-          <div class="dash-stat-card"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_ads_blocked'))}</span><span class="dash-stat-val">${adsBlocked.toLocaleString()}</span></div>
-          <div class="dash-stat-card"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_time_saved'))}</span><span class="dash-stat-val">${fmtDurationMs(savedMs)}</span></div>
-          <div class="dash-stat-card"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_top_channel'))}</span><span class="dash-stat-val" style="font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(topS ? (topS.channel_name || topS.channel_login) : '—')}</span></div>`;
+          <div class="dash-stat-card">
+            <span class="dash-stat-ico">${Icons.clock(16)}</span>
+            <div class="dash-stat-meta"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_watch_time'))}</span><span class="dash-stat-val">${fmtDurationMs(watchMs)}</span></div>
+          </div>
+          <div class="dash-stat-card">
+            <span class="dash-stat-ico is-green">${Icons.shield(16)}</span>
+            <div class="dash-stat-meta"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_ads_blocked'))}</span><span class="dash-stat-val">${adsBlocked.toLocaleString()}</span></div>
+          </div>
+          <div class="dash-stat-card">
+            <span class="dash-stat-ico is-amber">${Icons.sparkles(16)}</span>
+            <div class="dash-stat-meta"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_time_saved'))}</span><span class="dash-stat-val">${fmtDurationMs(savedMs)}</span></div>
+          </div>
+          <div class="dash-stat-card">
+            <span class="dash-stat-ico">${Icons.crown(16)}</span>
+            <div class="dash-stat-meta"><span class="dash-stat-lbl">${escapeHtml(t('dash_stat_top_channel'))}</span><span class="dash-stat-val" style="font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(topS ? (topS.channel_name || topS.channel_login) : '—')}</span></div>
+          </div>`;
         sec.appendChild(strip);
         return sec;
       });
@@ -34695,6 +35422,13 @@ function renderHomeDashboardDom() {
     }
   });
 
+  const activeHeroCard = wrap.querySelector(':scope > .dash-row-hero .dash-hero-card');
+  if (activeHeroCard && isDashHeroRowEnabled() && state.view === 'dashboard') {
+    attachDashHeroObserver(activeHeroCard);
+  } else {
+    stopDashHeroPreview(false);
+  }
+
   if (!wrap.children.length && rows.length) {
     wrap.innerHTML = `<div class="dash-row dash-row-skel"><div class="dash-carousel">${renderSkeletonCardsHtml(4)}</div></div>
       <div class="dash-row dash-row-skel"><div class="dash-carousel">${renderSkeletonCardsHtml(4)}</div></div>`;
@@ -34707,6 +35441,8 @@ function openHomeCustomizeModal() {
   if (!modal || !body) return;
   if (!Array.isArray(state.config.ui.home_rows) || !state.config.ui.home_rows.length) {
     state.config.ui.home_rows = DEFAULT_HOME_ROWS.map((r) => ({ ...r }));
+  } else if (!state.config.ui.home_rows.some((r) => r.id === 'hero')) {
+    state.config.ui.home_rows.unshift({ id: 'hero', enabled: true });
   }
   const rows = state.config.ui.home_rows;
 
@@ -34757,6 +35493,9 @@ function openHomeCustomizeModal() {
       const idx = Number(sw.dataset.hrowToggle);
       if (rows[idx]) {
         rows[idx].enabled = !rows[idx].enabled;
+        if (rows[idx].id === 'hero' && !rows[idx].enabled) {
+          stopDashHeroPreview(false);
+        }
         await persistConfig();
         openHomeCustomizeModal();
         renderHomeDashboard(true);
@@ -36611,12 +37350,15 @@ function renderTopbarStreamTabs() {
     bar.classList.add('hidden');
     bar.innerHTML = '';
     topbar.classList.remove('has-stream-tabs');
+    hideStreamTabRichTooltip();
+    renderSidebarFollows();
     return;
   }
 
   bar.classList.remove('hidden');
   topbar.classList.add('has-stream-tabs');
   bar.innerHTML = '';
+  hideStreamTabRichTooltip();
 
   const pulseId = state._justOpenedTabId || '';
   state._justOpenedTabId = '';
@@ -36635,9 +37377,6 @@ function renderTopbarStreamTabs() {
     const tabLabel = isMulti
       ? `${t('nav_multistream')} (${entry.ms_tiles.length})`
       : (entry.channel_name || entry.channel_login);
-    pill.title = isMulti
-      ? (msNames ? `${tabLabel} — ${msNames}` : tabLabel)
-      : (entry.game_name ? `${entry.channel_name} — ${entry.game_name}` : entry.channel_name);
 
     const avUrl = entry.avatar_url || state.avatarCache?.[entry.channel_login] || '';
     const initial = (entry.channel_name || entry.channel_login || '?').slice(0, 1);
@@ -36652,12 +37391,19 @@ function renderTopbarStreamTabs() {
     pill.innerHTML = `
       <span class="stream-tab-avatar-wrap">${avHtml}${isMulti || entry.is_live === false || entry.is_vod ? '' : '<span class="stream-tab-live-dot"></span>'}</span>
       <span class="stream-tab-name">${escapeHtml(tabLabel)}</span>
+      ${!isMulti && entry.is_vod ? '<span class="stream-tab-vod-chip">VOD</span>' : ''}
       <span class="stream-tab-actions">
         <button type="button" class="stream-tab-btn ${entry.muted ? 'is-muted' : 'is-audio-live'}" data-tab-mute="1" title="${escapeHtml(audioTitle)}">${audioIcon}</button>
         <button type="button" class="stream-tab-btn is-close" data-tab-close="1" title="${escapeHtml(t('tab_close'))}">${Icons.x(11)}</button>
       </span>`;
 
+    pill.addEventListener('mouseenter', () => {
+      if (bar.classList.contains('is-reordering')) return;
+      scheduleStreamTabRichTooltip(pill, entry, { isActive, isMulti, msNames, avUrl });
+    });
+    pill.addEventListener('mouseleave', () => hideStreamTabRichTooltip());
     pill.addEventListener('click', (e) => {
+      hideStreamTabRichTooltip();
       if (pill._suppressNextClick) {
         e.preventDefault();
         e.stopPropagation();
@@ -36676,6 +37422,7 @@ function renderTopbarStreamTabs() {
       activateStreamTab(entry.id);
     });
     pill.addEventListener('mousedown', (e) => {
+      hideStreamTabRichTooltip();
       if (e.button === 1) e.preventDefault();
     });
     pill.addEventListener('auxclick', (e) => {
@@ -36686,11 +37433,82 @@ function renderTopbarStreamTabs() {
       }
     });
     pill.addEventListener('contextmenu', (e) => {
+      hideStreamTabRichTooltip();
       showStreamTabContextMenu(e, entry);
     });
     attachStreamTabDragReorder(bar, pill, entry.id);
     bar.appendChild(pill);
   }
+  renderSidebarFollows();
+}
+
+let _streamTabTipTimer = null;
+function hideStreamTabRichTooltip() {
+  if (_streamTabTipTimer) {
+    clearTimeout(_streamTabTipTimer);
+    _streamTabTipTimer = null;
+  }
+  const el = $('streamTabRichTooltip');
+  if (el) el.classList.remove('visible');
+}
+
+function scheduleStreamTabRichTooltip(pill, entry, meta) {
+  hideStreamTabRichTooltip();
+  _streamTabTipTimer = setTimeout(() => {
+    _streamTabTipTimer = null;
+    if (!pill.isConnected || $('topbarStreamTabs')?.classList.contains('is-reordering')) return;
+    let tip = $('streamTabRichTooltip');
+    if (!tip) {
+      tip = document.createElement('div');
+      tip.id = 'streamTabRichTooltip';
+      tip.className = 'stream-tab-rich-tip';
+      document.body.appendChild(tip);
+    }
+    const isMulti = meta.isMulti;
+    const isVod = Boolean(entry.is_vod && !isMulti);
+    const isLive = Boolean(!isMulti && !isVod && entry.is_live !== false);
+    const viewersTxt = Number(entry.viewer_count) > 0 ? ` · ${fmtCompact(entry.viewer_count)}` : '';
+    const pillClass = isVod ? 'vod' : isLive ? 'live' : 'off';
+    const pillHtml = isVod
+      ? 'VOD'
+      : isLive
+        ? `<span class="st-tip-dot"></span>${escapeHtml(t('live_badge'))}${escapeHtml(viewersTxt)}`
+        : escapeHtml(t('offline'));
+    const titleTxt = isMulti
+      ? (meta.msNames || t('nav_multistream'))
+      : (entry.title || entry.channel_name || entry.channel_login || '');
+    const catTxt = isMulti
+      ? `${entry.ms_tiles?.length || 0} streams`
+      : (entry.game_name || (isVod ? 'VOD' : ''));
+    const rightHtml = [
+      entry.muted ? `<span class="st-tip-muted">${Icons.volumeOff(11)}</span>` : '',
+      meta.isActive ? `<span>${escapeHtml(t('nav_watch'))}</span>` : '',
+    ].filter(Boolean).join('');
+    const avHtml = meta.avUrl && !isMulti
+      ? `<img class="st-tip-av" src="${escapeHtml(meta.avUrl)}" alt="" />`
+      : `<span class="st-tip-av" style="display:inline-flex;align-items:center;justify-content:center;color:var(--accent-light)">${isMulti ? Icons.grid(12) : Icons.tv(12)}</span>`;
+
+    tip.innerHTML = `
+      <div class="st-tip-head">
+        <div class="st-tip-user">
+          ${avHtml}
+          <span class="st-tip-name">${escapeHtml(isMulti ? `${t('nav_multistream')} (${entry.ms_tiles?.length || 0})` : (entry.channel_name || entry.channel_login))}</span>
+        </div>
+        <span class="st-tip-pill ${pillClass}">${pillHtml}</span>
+      </div>
+      ${titleTxt ? `<div class="st-tip-title">${escapeHtml(titleTxt)}</div>` : ''}
+      <div class="st-tip-foot">
+        <span class="st-tip-cat">${escapeHtml(catTxt)}</span>
+        <span class="st-tip-right">${rightHtml}</span>
+      </div>`;
+
+    const rect = pill.getBoundingClientRect();
+    const tipW = 276;
+    const left = Math.max(10, Math.min(window.innerWidth - tipW - 10, rect.left));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(rect.bottom + 7)}px`;
+    tip.classList.add('visible');
+  }, 150);
 }
 
 function activateStreamTab(tabId) {
@@ -37093,6 +37911,8 @@ function handleTabActionFromChild(payload = {}) {
     loadSidebarExtras();
   } else if (act === 'open_download_modal' && payload.item) {
     openDownloadModal(payload.item);
+  } else if (act === 'open_whisper' && payload.peer) {
+    openWhisperWithUser(payload.peer);
   } else if (act === 'open_channel' && payload.login) {
     hideStreamTabsStageForBackground();
     openChannelProfile({
@@ -37751,7 +38571,7 @@ function buildDownloadCardHtml(d, compact = false) {
   if (isActive) {
     actionsHtml = `
       <button type="button" class="icon-btn small" data-dl-act="pause" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_pause'))}">${Icons.pause(14)}</button>
-      <button type="button" class="icon-btn small danger-hover" data-dl-act="cancel" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('cancel'))}">${Icons.x(14)}</button>`;
+      <button type="button" class="icon-btn small danger-hover" data-dl-act="cancel" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('cancel_lbl'))}">${Icons.x(14)}</button>`;
   } else if (isMuxing) {
     actionsHtml = `
       <button type="button" class="icon-btn small danger-hover" data-dl-act="cancel" data-dl-id="${escapeHtml(d.id)}" title="${escapeHtml(t('dl_cancel_mux'))}">${Icons.x(14)}</button>`;
@@ -37985,6 +38805,32 @@ async function openDownloadModal(item) {
       return;
     }
 
+    const getSelectedSpanSecs = () => {
+      if (isClip) return durSecs;
+      const fromInp = $('dlFromInp');
+      const toInp = $('dlToInp');
+      if (!fromInp && !toInp) return durSecs;
+      const parsedFrom = parseHmsToSecs(fromInp?.value || '00:00:00');
+      const rawTo = (toInp?.value || '').trim();
+      const parsedTo = rawTo ? parseHmsToSecs(rawTo) : durSecs;
+      if (parsedFrom === null || parsedTo === null) return 0;
+      const effTo = parsedTo > 0 ? parsedTo : durSecs;
+      if (effTo <= 0 || effTo <= parsedFrom) return 0;
+      return Math.max(0, effTo - parsedFrom);
+    };
+
+    const estimateQualityBytes = (q, spanSecs) => {
+      const bps = Number(q?.bitrate) || 0;
+      if (bps <= 0 || spanSecs <= 0) return 0;
+      return Math.round((bps / 8) * spanSecs);
+    };
+
+    const formatQualityOptionLabel = (q, spanSecs) => {
+      const base = q.label || q.name || q.quality || '';
+      const est = estimateQualityBytes(q, spanSecs);
+      return est > 0 ? `${base}  ·  ~${fmtBytes(est)}` : base;
+    };
+
     let chosenDir = state.config?.ui?.download_dir || defDir || '';
     body.innerHTML = `
       <div class="dl-modal-preview">
@@ -37997,7 +38843,7 @@ async function openDownloadModal(item) {
       <div class="dl-form-group">
         <label class="dl-form-label" for="dlQualitySel">${escapeHtml(t('dl_quality_lbl'))}</label>
         <select id="dlQualitySel" class="pro-select">
-          ${qualities.map((q, idx) => `<option value="${idx}">${escapeHtml(q.label || q.name || q.quality)}</option>`).join('')}
+          ${qualities.map((q, idx) => `<option value="${idx}">${escapeHtml(formatQualityOptionLabel(q, durSecs))}</option>`).join('')}
         </select>
       </div>
       ${!isClip ? `<div class="dl-form-group">
@@ -38019,12 +38865,45 @@ async function openDownloadModal(item) {
         </div>
       </div>
       <div class="dl-modal-footer">
-        <button type="button" id="btnDlModalCancel" class="btn secondary small">${escapeHtml(t('cancel'))}</button>
-        <button type="button" id="btnDlModalStart" class="btn primary small">${Icons.download(14)}<span>${escapeHtml(t('dl_start_btn'))}</span></button>
+        <div id="dlEstSizePill" class="dl-est-size-pill hidden"></div>
+        <div class="dl-modal-footer-btns">
+          <button type="button" id="btnDlModalCancel" class="btn secondary small">${escapeHtml(t('cancel_lbl'))}</button>
+          <button type="button" id="btnDlModalStart" class="btn primary small">${Icons.download(14)}<span>${escapeHtml(t('dl_start_btn'))}</span></button>
+        </div>
       </div>`;
 
+    const refreshEstimatedSizeUi = () => {
+      const sel = $('dlQualitySel');
+      const pill = $('dlEstSizePill');
+      const spanSecs = getSelectedSpanSecs();
+      if (sel) {
+        for (let i = 0; i < qualities.length; i++) {
+          const opt = sel.options[i];
+          if (opt) opt.textContent = formatQualityOptionLabel(qualities[i], spanSecs);
+        }
+      }
+      if (pill) {
+        const qIdx = Number(sel?.value || 0);
+        const chosenQ = qualities[qIdx] || qualities[0];
+        const est = estimateQualityBytes(chosenQ, spanSecs);
+        if (est > 0) {
+          const isSliced = !isClip && durSecs > 0 && spanSecs < durSecs;
+          const durNote = isSliced ? ` (${fmtDurationSecs(spanSecs)})` : '';
+          pill.innerHTML = `${Icons.hardDrive(13)}<span>${escapeHtml(t('dl_est_size'))} : <strong>~${escapeHtml(fmtBytes(est))}</strong>${escapeHtml(durNote)}</span>`;
+          pill.classList.remove('hidden');
+        } else {
+          pill.classList.add('hidden');
+        }
+      }
+    };
+    refreshEstimatedSizeUi();
+
+    $('dlQualitySel')?.addEventListener('change', refreshEstimatedSizeUi);
+    $('dlFromInp')?.addEventListener('input', refreshEstimatedSizeUi);
+    $('dlToInp')?.addEventListener('input', refreshEstimatedSizeUi);
     $('btnDlFromHere')?.addEventListener('click', () => {
       if ($('dlFromInp')) $('dlFromInp').value = formatSecsToHms(curSecs);
+      refreshEstimatedSizeUi();
     });
     $('btnDlModalPickDir')?.addEventListener('click', async () => {
       const picked = await pickDownloadFolder();

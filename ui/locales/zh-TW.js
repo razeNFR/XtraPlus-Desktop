@@ -1649,4 +1649,12 @@ export default {
   dl_resume_at: "從 {time} 繼續播放",
   set_center_player: "垂直置中顯示播放器",
   set_center_player_desc: "開啟實況時將影片播放器在視窗全高內垂直置中顯示（向下捲動即可查看頻道資訊、重播與剪輯）。",
+  dash_row_hero: "精選推薦",
+  dash_hero_eyebrow: "精選推薦 · 正在直播的追隨頻道",
+  dash_hero_eyebrow_top: "精選推薦 · 正在直播",
+  dash_sum_live: "{n} 個追隨正在直播",
+  dash_sum_resume: "{n} 個待繼續重播",
+  dash_sum_ads: "已攔截 {n} 次廣告",
+  chat_new_messages: "新訊息",
+  dl_est_size: "預估大小",
 };

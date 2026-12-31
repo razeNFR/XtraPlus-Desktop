@@ -1674,4 +1674,12 @@ export default {
   dl_resume_at: "Lanjutkan di {time}",
   set_center_player: "Tengahkan pemutar secara vertikal",
   set_center_player_desc: "Menampilkan pemutar video tepat di tengah tinggi layar saat membuka stream (gulir ke bawah untuk info channel, VOD, dan klip).",
+  dash_row_hero: "Unggulan",
+  dash_hero_eyebrow: "Unggulan · Diikuti sedang live",
+  dash_hero_eyebrow_top: "Unggulan · Sedang live",
+  dash_sum_live: "{n} diikuti sedang live",
+  dash_sum_resume: "{n} VOD untuk dilanjutkan",
+  dash_sum_ads: "{n} iklan diblokir",
+  chat_new_messages: "Pesan baru",
+  dl_est_size: "Perkiraan ukuran",
 };

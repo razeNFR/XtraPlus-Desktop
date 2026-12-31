@@ -1658,4 +1658,12 @@ export default {
   dl_resume_at: "متابعة من {time}",
   set_center_player: "توسيط مشغّل الفيديو عمودياً",
   set_center_player_desc: "يعرض مشغّل الفيديو في منتصف ارتفاع الشاشة عند فتح البث (مرّر للأسفل لعرض معلومات القناة وملفات VOD والمقاطع).",
+  dash_row_hero: "مميز",
+  dash_hero_eyebrow: "مميز · متابَع مباشر",
+  dash_hero_eyebrow_top: "مميز · مباشر الآن",
+  dash_sum_live: "{n} متابَع مباشر",
+  dash_sum_resume: "{n} فيديوهات للاستئناف",
+  dash_sum_ads: "{n} إعلان تم حظره",
+  chat_new_messages: "رسائل جديدة",
+  dl_est_size: "الحجم التقريبي",
 };

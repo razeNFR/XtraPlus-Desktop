@@ -1580,4 +1580,12 @@ export default {
   dl_resume_at: "Fortsetzen ab {time}",
   set_center_player: "Videoplayer vertikal zentrieren",
   set_center_player_desc: "Zentriert den Videoplayer beim Öffnen eines Streams über die gesamte Höhe (nach unten scrollen für Kanalinfos, VODs und Clips).",
+  dash_row_hero: "Im Fokus",
+  dash_hero_eyebrow: "Im Fokus · Gefolgt live",
+  dash_hero_eyebrow_top: "Im Fokus · Jetzt live",
+  dash_sum_live: "{n} Gefolgte live",
+  dash_sum_resume: "{n} VODs fortsetzen",
+  dash_sum_ads: "{n} Werbungen blockiert",
+  chat_new_messages: "Neue Nachrichten",
+  dl_est_size: "Geschätzte Größe",
 };

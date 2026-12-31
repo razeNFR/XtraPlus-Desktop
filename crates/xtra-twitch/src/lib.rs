@@ -224,6 +224,8 @@ pub struct ChannelAboutInfo {
     pub display_name: String,
     pub description: String,
     pub avatar_url: String,
+    #[serde(default)]
+    pub banner_url: String,
     pub followers_count: u64,
     pub panels: Vec<ChannelPanel>,
     #[serde(default)]
@@ -2817,6 +2819,7 @@ impl TwitchClient {
                     displayName
                     description
                     profileImageURL(width: 150)
+                    bannerImageURL
                     followers { totalCount }
                     channel {
                         socialMedias {
@@ -2913,6 +2916,7 @@ impl TwitchClient {
             display_name: u["displayName"].as_str().unwrap_or(login).to_string(),
             description: u["description"].as_str().unwrap_or("").to_string(),
             avatar_url: u["profileImageURL"].as_str().unwrap_or("").to_string(),
+            banner_url: u["bannerImageURL"].as_str().unwrap_or("").to_string(),
             followers_count: u["followers"]["totalCount"].as_u64().unwrap_or(0),
             panels,
             social_medias,

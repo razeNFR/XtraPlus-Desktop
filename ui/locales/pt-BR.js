@@ -1647,4 +1647,12 @@ export default {
   dl_resume_at: "Retomar em {time}",
   set_center_player: "Centralizar o player verticalmente",
   set_center_player_desc: "Centraliza o player de vídeo em toda a altura da tela ao abrir uma live (role para baixo para ver informações do canal, VODs e clipes).",
+  dash_row_hero: "Em destaque",
+  dash_hero_eyebrow: "Em destaque · Seguido ao vivo",
+  dash_hero_eyebrow_top: "Em destaque · Ao vivo",
+  dash_sum_live: "{n} seguidos ao vivo",
+  dash_sum_resume: "{n} VODs para continuar",
+  dash_sum_ads: "{n} anúncios bloqueados",
+  chat_new_messages: "Novas mensagens",
+  dl_est_size: "Tamanho estimado",
 };

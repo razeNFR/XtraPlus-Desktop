@@ -1276,4 +1276,12 @@ export default {
   dl_resume_at: "Resume at {time}",
   set_center_player: "Center video player vertically",
   set_center_player_desc: "Centers the video player across the full watch height when opening a stream (scroll down to view channel info, VODs, and clips).",
+  dash_row_hero: "Featured",
+  dash_hero_eyebrow: "Featured · Followed live",
+  dash_hero_eyebrow_top: "Featured · Live now",
+  dash_sum_live: "{n} followed live",
+  dash_sum_resume: "{n} VODs to resume",
+  dash_sum_ads: "{n} ads blocked",
+  chat_new_messages: "New messages",
+  dl_est_size: "Estimated size",
 };

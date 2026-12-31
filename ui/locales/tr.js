@@ -1659,4 +1659,12 @@ export default {
   dl_resume_at: "{time} konumundan devam et",
   set_center_player: "Oynatıcıyı dikey olarak ortala",
   set_center_player_desc: "Yayın açıldığında video oynatıcıyı ekranın tam yüksekliğinde ortalar (kanal bilgileri, VOD ve klipler için aşağı kaydırın).",
+  dash_row_hero: "Öne Çıkan",
+  dash_hero_eyebrow: "Öne Çıkan · Takip edilen canlı",
+  dash_hero_eyebrow_top: "Öne Çıkan · Şimdi canlı",
+  dash_sum_live: "{n} takip edilen canlı",
+  dash_sum_resume: "{n} devam edilecek VOD",
+  dash_sum_ads: "{n} reklam engellendi",
+  chat_new_messages: "Yeni mesajlar",
+  dl_est_size: "Tahmini boyut",
 };
